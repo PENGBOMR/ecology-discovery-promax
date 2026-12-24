@@ -1,0 +1,22 @@
+# Changelog
+
+All notable changes and verification boundaries for `ecology-discovery-promax` are documented here.
+
+## [0.1.0-trial] - 2026-12-24 (`v0.1-trial`)
+
+### Added
+- **Core Protocol (`SKILL.md`)**: Six switchable discovery entry routes (`Data-first`, `Question-first`, `Anomaly-first`, `Manuscript-first`, `Theory-first`, `Portfolio-first`), uncertainty-driven discovery loop, construct-to-estimand separation, sticky `PRE-DATA`/`POST-DATA` and `COLD`/`PARTIAL`/`EXPOSED` provenance tracking, two-axis evidence taxonomy, three-tier candidate maturity (`SPARK -> TENSION -> QUESTION`), separate `KEEP` gate for sound normal studies, and five-bucket candidate triage.
+- **13 Orthogonal Reference Modules + Synthetic Case Bank (`references/`)**: Self-contained discovery guidance spanning construct validity & DGP, multi-register literature & anti-packaging novelty tests, artificial-vs-natural coordinate anomaly triage, scale & Fox/Price compositional decompositions, tension-driven question generation, competing hypotheses & active falsification, estimand identifiability & synthetic DGP simulation, field/manipulative experiments, spatial/remote-sensing/ML discovery, process/earth-system models, multi-source synthesis/global-change/meta-analysis, cross-disciplinary isomorphism & multi-project portfolios, and reframing/decision/handoff governance.
+- **Templates (`templates/`)**: Progressive 15-element `research-question.md` (with explicit identifiability verdict in item 10), `hypothesis-matrix.md`, two-axis `evidence-matrix.csv`, neutral dynamic `local-agent-prompt.md` (with `looks_taken` ledger), and unilateral `discovery-handoff.json` (`max_hops: 2`, `open_after_cold_read: true`).
+- **Zero-Dependency Tabular Profiler (`scripts/profile_tabular_data.py`)**: Pure Python 3.10+ stdlib read-only inspector for `.csv`/`.tsv` and `.xlsx` files (`--sheet`, `--columns`, `--group-col`, `--redact`, `--header-row`, `--encoding`), reporting normalized `<f>` formulas, hidden sheets/rows/columns, missing/sentinel warnings, effective covariate levels, and permutation-checked two-operand candidate structures while outputting no data rows and suppressing coordinate summaries.
+- **Automated Engineering & Synthetic Paired Benchmark Fixture Suites (`tests/`)**: Phase 1 structural/profiler/privacy unittest suite and Phase 2 20-archetype single-condition-flip + irrelevant-perturbation invariance fixture and profiler test suite.
+
+### Review & Verification Status (Honest Boundaries)
+- **Design & Multi-Round Non-Author Cross-Review**: Completed blind Round 1 architecture design, Round 2 cross-critique, and multi-round non-author module cross-review between **Claude** (`claude-opus-5-6`) and **Gemini** (`Gemini Carbon (High)`), closing all Round 1–3 findings (`G-R1-1..6`, `C-R1-1..41`, `M1–M4`, `m1–m12`, and `R3-1`) with bilateral `NON-AUTHOR FINAL SIGN-OFF: PASS`, `16/16` stdlib engineering/profiler/privacy tests passing, and `8/8` blind synthetic paired-flip & invariance vignettes verified.
+- **Pending Third-Party Model Audit**: **OpenAI Codex** was unavailable during `v0.1-trial` development due to quota exhaustion; independent Codex audit (prioritizing `references/07-identification-and-tests.md` and `scripts/profile_tabular_data.py`) remains pending.
+- **Pending Phase 3 Real-Research Validation**: Not yet evaluated in blind multi-arm trials (unassisted model vs. length-matched generic scientific prompt vs. `ecology-discovery-promax`) by independent domain ecologists on held-out real studies. Remains `v0.1-trial` with `allow_implicit_invocation: false`.
+
+### Known Limitations in `v0.1-trial`
+1. `scripts/profile_tabular_data.py` profiles tabular `.csv`/`.tsv` and `.xlsx` data only; it does not auto-dump `.docx` or `.pdf` manuscripts (preventing premature Title/Abstract exposure during `Entry D` Stage 3 Cold Start and avoiding stdlib PDF object-stream limits). For `Entry D` cold starts, supply data dictionaries, variable tables, or Methods excerpts first.
+2. Automated algebraic checks test two-operand additive/scaled-product/ratio relations and constant-sum closures among columns present in the inspected table; three-or-more-operand formulas without intermediate columns and off-table upstream model dependencies are not detected automatically.
+3. Platforms that do not enforce `agents/openai.yaml` (`allow_implicit_invocation: false`) rely on the explicit trigger rule in `SKILL.md` frontmatter `description`.

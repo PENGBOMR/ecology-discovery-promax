@@ -1,0 +1,72 @@
+{
+  "schema_version": "0.1-trial",
+  "handoff_id": "<unique-id-without-personal-names>",
+  "from": "ecology-discovery-promax",
+  "to": "<recipient chosen by the human>",
+  "status": "DRAFT",
+  "frozen_on": "<YYYY-MM-DD>",
+  "question_version": 1,
+  "hop": 1,
+  "max_hops": 2,
+  "human_authorized": false,
+  "new_information_since_last_hop": [],
+  "open_after_cold_read": true,
+  "question": "<one answerable sentence>",
+  "estimand": "<contrast, outcome, population, scale and period>",
+  "independent_unit": "<unit of independent assignment or sampling>",
+  "scope": {
+    "target_population": "<population named in the claim>",
+    "sampled_population": "<population that could enter the sample>",
+    "spatial": "<extent and support>",
+    "temporal": "<period and resolution>",
+    "excluded": []
+  },
+  "question_origin": "<PRE-DATA or POST-DATA>",
+  "exposure_status": "<COLD, PARTIAL or EXPOSED>",
+  "looks_taken": {
+    "count": null,
+    "summary": "<outcomes, subgroups, models and exclusions already examined; say unknown if unknown>"
+  },
+  "competing_hypotheses": [
+    {
+      "id": "H0",
+      "statement": "<strongest account requiring no new mechanism>",
+      "relation_to_others": "<competing or coexisting>",
+      "discriminating_prediction": "<observation on which it differs from its rivals>"
+    },
+    {
+      "id": "H1",
+      "statement": "<proposed mechanism>",
+      "relation_to_others": "<competing or coexisting>",
+      "discriminating_prediction": "<observation on which it differs from its rivals>"
+    }
+  ],
+  "evidence": [
+    {
+      "statement": "<load-bearing statement, including contrary evidence>",
+      "data_status": "<one of the 11 data statuses, for this data-claim pair>",
+      "evidence_source": "<OBSERVED, DERIVED, MODELLED, DOCUMENTED, INFERRED or HYPOTHESIZED>",
+      "test_status": "UNTESTED",
+      "reproduction_scope": "<same-data, independent-data, independent-method, or null>",
+      "reading_depth": null,
+      "error_source": "<instrument, dataset, team or product that could be wrong>",
+      "location": "<file, table, figure or citation>"
+    }
+  ],
+  "open_unknowns": [],
+  "failure_conditions": [
+    "<result that would refute or retire the question>"
+  ],
+  "materials": [
+    {
+      "label": "<neutral description>",
+      "relative_path": "<relative path only>",
+      "may_open": false
+    }
+  ],
+  "confidentiality": {
+    "contains_unpublished_content": true,
+    "external_transmission_allowed": false,
+    "restrictions": "<limits set by the human>"
+  }
+}
