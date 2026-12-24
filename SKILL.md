@@ -91,6 +91,16 @@ On exit, report the decision, the evidence that settled it, what remains unknown
 
 If the user has already stated the conclusion, tag `PARTIAL` or `EXPOSED` and proceed. Do not stage a cold read that did not happen.
 
+### Autonomous Multi-Agent Research Mode and Long-Term Memory
+
+Optional extension of Autonomous Mode for a long, multi-phase project. Load [references/14-autonomous-orchestration.md](references/14-autonomous-orchestration.md) first.
+
+- **Two layers**: this skill (Layer 1) works 100% standalone. If installed, `scripts/orchestrate_discovery.py` (Layer 2) only schedules tasks, keeps ledgers and enforces gates. It holds no scientific opinion.
+- **Order**: when unit count permits, split the holdout before profiling; freeze blind proposals before cross-reading, and falsify before synthesis. Agreement among models is not evidence.
+- **Honest participation**: record a missing, unauthorized or quota-exhausted model as absent. Never write its opinion. One model in several roles is one voice.
+- **PI authority**: `Decision A–G` stop only the affected branch. Silence is never approval, and a PI choice never upgrades an evidence tag.
+- **Memory**: Long-Term Research Memory is private, opt-in and stored outside the data folder. Its matches enter discussion only after proposals are frozen.
+
 ## Six Switchable Entries
 
 | Entry | User brings | First move | Primary module | Switch when |
@@ -149,6 +159,7 @@ Load **one** primary module for the current entry. Load another only after namin
 | [references/11-synthesis-and-global-change.md](references/11-synthesis-and-global-change.md) | What pooled studies or multi-driver comparisons can show |
 | [references/12-transfer-and-portfolio.md](references/12-transfer-and-portfolio.md) | Whether an imported idea fits; how projects relate |
 | [references/13-reframing-triage-and-decisions.md](references/13-reframing-triage-and-decisions.md) | Keep, change, rank or stop; delegation and handoff |
+| [references/14-autonomous-orchestration.md](references/14-autonomous-orchestration.md) | How to run an authorized multi-agent project; PI decisions and memory |
 | [references/cases.md](references/cases.md) | How one changed condition flips a judgment (synthetic pairs) |
 
 **Templates**, used only when a file is wanted:
@@ -158,6 +169,9 @@ Load **one** primary module for the current entry. Load another only after namin
 - [templates/evidence-matrix.csv](templates/evidence-matrix.csv): two-axis evidence log
 - [templates/local-agent-prompt.md](templates/local-agent-prompt.md): non-leading delegation prompt
 - [templates/discovery-handoff.json](templates/discovery-handoff.json): unilateral handoff
+- [templates/independent-discovery-12.md](templates/independent-discovery-12.md): blind 12-item proposal, one per participating model
+- [templates/pi-decision-brief.md](templates/pi-decision-brief.md): 8-section brief for a decision only the PI can make
+- [templates/research-design-24.md](templates/research-design-24.md): frozen 24-section research design
 
 **Optional script**: [scripts/profile_tabular_data.py](scripts/profile_tabular_data.py) is a read-only, offline structural profile of `.csv` or `.xlsx` files. It flags patterns to inspect, not errors or discoveries. Running it counts as a look at the data, so update `looks_taken`.
 

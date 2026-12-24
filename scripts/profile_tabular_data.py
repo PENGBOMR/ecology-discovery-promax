@@ -74,6 +74,12 @@ COORD_NAME_RE = re.compile(
 )
 CELL_REF_RE = re.compile(r"^([A-Za-z]+)(\d+)$")
 FORMULA_ROW_NORM_RE = re.compile(r"(\$?[A-Za-z]+)\$?\d+")
+STRUCTURAL_ID_OR_DESIGN_COL_RE = re.compile(
+    r"(?:^|[_\s.\-])(id|site|sites|plot|plots|block|blocks|watershed|watersheds|catchment|catchments|"
+    r"station|stations|transect|transects|mesocosm|mesocosms|chamber|chambers|year|date|time|period|"
+    r"season|treatment|group|replicate|rep|stratum|strata)(?:$|[_\s.\-])|样地|站点|区组|流域|年份|日期|处理",
+    re.IGNORECASE,
+)
 
 
 def _is_missing_token(raw: str) -> bool:
@@ -783,6 +789,7 @@ def profile_table(
     redact_columns: list[str] | None = None,
     header_row: int | None = None,
     encoding: str | None = None,
+    structure_only: bool = False,
 ) -> dict[str, Any]:
     path = Path(file_path)
     if not path.exists() or not path.is_file():
@@ -911,6 +918,13 @@ def profile_table(
             else [None] * n_rows
         )
 
+        is_structural_key = (
+            not is_numeric
+            or c_i == group_idx
+            or bool(STRUCTURAL_ID_OR_DESIGN_COL_RE.search(h))
+        )
+        suppress_outcome_levels = bool(structure_only and not is_structural_key)
+
         prof: dict[str, Any] = {
             "name": h,
             "inferred_kind": (
@@ -923,13 +937,15 @@ def profile_table(
             "missing_rate": missing_rate,
             "unparsed_token_count": unparsed_non_missing,
             "suspected_sentinel_count": sum(sentinel_hits.get(s, 0) for s in active_sentinels) if has_any_numeric else 0,
-            "effective_distinct_levels": distinct_count,
-            "is_constant": distinct_count <= 1 and len(non_empty) > 0,
+            "effective_distinct_levels": 0 if suppress_outcome_levels else distinct_count,
+            "is_constant": (False if suppress_outcome_levels else (distinct_count <= 1 and len(non_empty) > 0)),
             "coordinate_column_detected": is_coord_like,
-            "summary_redacted": is_redacted,
+            "summary_redacted": is_redacted or bool(structure_only),
         }
+        if suppress_outcome_levels:
+            prof["outcome_levels_suppressed_in_structure_only"] = True
 
-        if is_numeric and clean_vals and not is_redacted:
+        if is_numeric and clean_vals and not is_redacted and not structure_only:
             vmin = min(clean_vals)
             vmax = max(clean_vals)
             span = vmax - vmin
@@ -952,7 +968,7 @@ def profile_table(
                 ),
             }
 
-        if group_idx is not None and c_i != group_idx and n_rows > 0:
+        if group_idx is not None and c_i != group_idx and n_rows > 0 and not structure_only:
             by_grp_total: dict[str, int] = {}
             by_grp_miss: dict[str, int] = {}
             by_grp_nonmiss: dict[str, int] = {}
@@ -984,13 +1000,22 @@ def profile_table(
 
         col_profiles.append(prof)
 
-    candidate_structures, relation_scan = _detect_candidate_structures(
-        headers, parsed_cols, focus_columns, warnings
-    )
+    if structure_only:
+        candidate_structures = []
+        relation_scan = {
+            "performed": False,
+            "columns_scanned": [],
+            "reason_skipped": "Skipped in --structure-only mode (value summaries and cross-column relation scans suppressed).",
+        }
+    else:
+        candidate_structures, relation_scan = _detect_candidate_structures(
+            headers, parsed_cols, focus_columns, warnings
+        )
 
     return {
         "schema_version": SCHEMA_VERSION,
         "status": "complete",
+        "structure_only": bool(structure_only),
         "file_name": path.name,
         "format": fmt,
         "active_sheet": active_sheet,
@@ -1044,6 +1069,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Explicit text encoding for CSV/TSV files (e.g., utf-8, gb18030, cp1252)",
     )
+    parser.add_argument(
+        "--structure-only",
+        action="store_true",
+        help="Inspect headers, types, missingness, group invariance, hidden sheets/rows/columns, and .xlsx formulas without value summaries or relation scans",
+    )
     args = parser.parse_args(argv)
     focus = [c.strip() for c in args.columns.split(",") if c.strip()] if args.columns else None
     redact = [c.strip() for c in args.redact.split(",") if c.strip()] if args.redact else None
@@ -1055,6 +1085,7 @@ def main(argv: list[str] | None = None) -> int:
         redact_columns=redact,
         header_row=args.header_row,
         encoding=args.encoding,
+        structure_only=args.structure_only,
     )
     sys.stdout.buffer.write((json.dumps(out, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
     return 0 if out.get("status") == "complete" else 1

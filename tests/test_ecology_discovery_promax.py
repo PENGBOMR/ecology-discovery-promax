@@ -9,6 +9,7 @@ scientific discovery capability on held-out ecological studies (Phase 3).
 
 from __future__ import annotations
 
+import ast
 import csv
 import io
 import json
@@ -42,6 +43,7 @@ EXPECTED_LINE_BUDGETS = {
     "references/11-synthesis-and-global-change.md": 100,
     "references/12-transfer-and-portfolio.md": 100,
     "references/13-reframing-triage-and-decisions.md": 150,
+    "references/14-autonomous-orchestration.md": 160,
     "references/cases.md": 160,
 }
 
@@ -51,6 +53,9 @@ EXPECTED_TEMPLATES = [
     "templates/evidence-matrix.csv",
     "templates/local-agent-prompt.md",
     "templates/discovery-handoff.json",
+    "templates/independent-discovery-12.md",
+    "templates/pi-decision-brief.md",
+    "templates/research-design-24.md",
 ]
 
 DATA_STATUSES_11 = {
@@ -576,9 +581,58 @@ class TestTabularProfiler(unittest.TestCase):
 
     def test_no_network_imports_in_scripts(self) -> None:
         banned = re.compile(r"\b(urllib|http\.client|socket|requests|httpx|aiohttp|ftplib)\b")
-        for py in (REPO_ROOT / "scripts").glob("*.py"):
+        banned_ast_roots = {
+            "urllib",
+            "http",
+            "socket",
+            "ssl",
+            "requests",
+            "httpx",
+            "aiohttp",
+            "ftplib",
+            "xmlrpc",
+            "websocket",
+            "websockets",
+        }
+        http_transport_found = False
+        for py in (REPO_ROOT / "scripts").rglob("*.py"):
+            if py.name == "http_transport.py" and py.parent.name == "discovery_orchestrator":
+                http_transport_found = True
+                continue
             src = py.read_text(encoding="utf-8")
-            self.assertIsNone(banned.search(src), f"Forbidden network module reference in {py.name}")
+            rel = py.relative_to(REPO_ROOT)
+            self.assertIsNone(
+                banned.search(src),
+                f"Forbidden network module reference in {rel}",
+            )
+            tree = ast.parse(src, filename=str(rel))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        root = alias.name.split(".", 1)[0]
+                        self.assertNotIn(root, banned_ast_roots, f"Forbidden AST import '{alias.name}' in {rel}")
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level == 0 and node.module:
+                        root = node.module.split(".", 1)[0]
+                        self.assertNotIn(root, banned_ast_roots, f"Forbidden AST from-import '{node.module}' in {rel}")
+        self.assertTrue(
+            http_transport_found,
+            "Missing required single network firewall module scripts/discovery_orchestrator/http_transport.py",
+        )
+        from discovery_orchestrator import http_transport
+
+        for non_loopback_url in (
+            "http://example.com/health",
+            "https://example.org/api",
+            "http://localhost:8766/health",
+            "http://192.168.1.1:8766/health",
+            "http://0.0.0.0:8766/health",
+            "http://127.0.0.1.example.com:8766/health",
+            "ftp://example.com/resource",
+        ):
+            with self.subTest(url=non_loopback_url):
+                with self.assertRaises(ValueError):
+                    http_transport.check_agora_health(non_loopback_url, timeout_s=0.2)
 
 
 class TestRepositoryPrivacyHygiene(unittest.TestCase):
@@ -588,6 +642,18 @@ class TestRepositoryPrivacyHygiene(unittest.TestCase):
             "design_claude.md",
             "design_codex.md",
             "ARCHITECTURE_DECISIONS.md",
+            "ORCHESTRATION_DECISIONS.md",
+            "ORCHESTRATION_SPEC.md",
+            "CLI_CAPABILITIES_PROBE.md",
+            "CONTRACT_PROBE_P1_P9.md",
+            "design_orchestration_gemini.md",
+            "design_orchestration_claude.md",
+            "critique_orch_gemini_on_claude.md",
+            "critique_orch_claude_on_gemini.md",
+            "critique_gemini_on_claude.md",
+            "critique_claude_on_gemini.md",
+            "codex_absence_record.md",
+            "PROJECT_SPEC.md",
         }
         patterns = [
             re.compile(r"[A-Za-z]:\\Users\\[A-Za-z0-9_.-]+", re.IGNORECASE),
