@@ -10,10 +10,15 @@ from __future__ import annotations
 
 import copy
 import csv
+import dataclasses
 import inspect
+import io
 import json
+import math
 import re
 import sys
+import time
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Any
@@ -22,6 +27,7 @@ from .adapters import AdapterRegistry
 from .dag import DAGScheduler, make_cache_key
 from .ledgers import LedgerStore
 from .models import (
+    CONSENT_TIER_RANK,
     DATA_STATUSES_11,
     EVIDENCE_SOURCES_6,
     EXIT_BLOCKED,
@@ -49,10 +55,12 @@ from .models import (
     IndependenceRecord,
     MaturityTier,
     NegativeControlSpec,
+    OrchestrationError,
     PhaseId,
     PilotTestSpec,
     ProjectStatus,
     QuestionOrigin,
+    StateInvariantError,
     TaskStatus,
     sha256_bytes,
     sha256_text,
@@ -98,26 +106,180 @@ _READING_DEPTH_RANK: dict[str, int] = {
 
 UNIT_CANDIDATE_PRIORITY: tuple[str, ...] = (
     "watershed_id",
+    "watershed_code",
     "watershed",
     "catchment_id",
+    "catchment_code",
     "catchment",
     "basin_id",
+    "basin_code",
     "site_id",
+    "site_code",
     "site",
     "station_id",
+    "station_code",
     "station",
     "block_id",
+    "block_code",
     "block",
     "grid_cell_id",
+    "grid_cell_code",
     "plot_id",
+    "plot_code",
     "plot",
     "transect_id",
+    "transect_code",
     "mesocosm_id",
+    "mesocosm_code",
     "chamber_id",
+    "chamber_code",
+    "sample_unit_id",
+    "unit_id",
+    "unit_code",
     "样地",
     "站点",
     "区组",
     "流域",
+)
+
+_OBSERVATION_ID_BLACKLIST: frozenset[str] = frozenset(
+    {
+        "id",
+        "row_id",
+        "rowid",
+        "obs_id",
+        "observation_id",
+        "record_id",
+        "sample_id",
+        "subsample_id",
+        "measurement_id",
+        "reading_id",
+        "entry_id",
+        "specimen_id",
+        "replicate_id",
+        "rep_id",
+        "index",
+        "uuid",
+    }
+)
+
+_PHASE4_DIRECTIONAL_NOISE: frozenset[str] = frozenset(
+    {
+        "increase",
+        "increases",
+        "increased",
+        "increasing",
+        "decrease",
+        "decreases",
+        "decreased",
+        "decreasing",
+        "suppress",
+        "suppresses",
+        "suppressed",
+        "suppressing",
+        "enhance",
+        "enhances",
+        "enhanced",
+        "enhancing",
+        "attenuate",
+        "attenuates",
+        "attenuated",
+        "accelerate",
+        "accelerates",
+        "accelerated",
+        "decline",
+        "declines",
+        "declined",
+        "rise",
+        "rises",
+        "rose",
+        "fall",
+        "falls",
+        "fell",
+        "drive",
+        "drives",
+        "driven",
+        "cause",
+        "causes",
+        "caused",
+        "reduce",
+        "reduces",
+        "reduced",
+        "induce",
+        "induces",
+        "induced",
+        "inhibit",
+        "inhibits",
+        "inhibited",
+        "stimulate",
+        "stimulates",
+        "stimulated",
+        "amplify",
+        "amplifies",
+        "amplified",
+        "amplifying",
+        "dampen",
+        "dampens",
+        "dampened",
+        "dampening",
+        "asymmetrically",
+        "asymmetric",
+        "symmetrically",
+        "symmetric",
+        "nonlinear",
+        "nonlinearly",
+        "monotonically",
+        "monotonic",
+        "steeply",
+        "gradually",
+        "markedly",
+        "modestly",
+        "substantially",
+        "consistently",
+        "divergent",
+        "convergent",
+        "elevated",
+        "depressed",
+        "sharply",
+        "strongly",
+        "weakly",
+        "rapidly",
+        "slowly",
+        "higher",
+        "lower",
+        "positive",
+        "negative",
+        "significant",
+        "significantly",
+        "slope",
+        "slopes",
+        "correlation",
+        "correlated",
+        "regression",
+        "effect",
+        "effects",
+        "impact",
+        "impacts",
+        "influence",
+        "shift",
+        "shifts",
+        "alter",
+        "alters",
+        "within",
+        "between",
+        "across",
+        "plot",
+        "plots",
+        "site",
+        "sites",
+        "block",
+        "blocks",
+        "unit",
+        "units",
+        "mean",
+        "total",
+        "ratio",
+    }
 )
 
 _UNCHARGED_UNAVAILABLE_STATUSES: frozenset[str] = frozenset(
@@ -225,6 +387,174 @@ def _call_flexible(fn: Any, *args: Any, **kwargs: Any) -> Any:
 def _norm_compare_key(raw: str) -> str:
     cleaned = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", str(raw or "").lower()).strip()
     return re.sub(r"\s+", " ", cleaned)
+
+
+_CASE_SENSITIVE_SI_SPEC_RE = re.compile(
+    r"(?<![A-Za-z])(?:[TGMkhdmu\u03bcnpf](?:g|m|J|W|Pa|mol|L|l|Hz|V|A|N|S|C|Bq|Gy|Sv|kat))(?=(?:[\-\^/\d\s.,;)\]]|$))"
+)
+
+
+def _contains_unpaired_surrogate(obj: Any) -> bool:
+    """Iterative unpaired UTF-16 surrogate check immune to deeply nested JSON RecursionError (R5-NEW-P0-01, R5-NEW-P0-02)."""
+    stack: list[Any] = [obj]
+    seen_ids: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if any(0xD800 <= ord(ch) <= 0xDFFF for ch in cur):
+                return True
+        elif isinstance(cur, dict):
+            cid = id(cur)
+            if cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            for k, v in cur.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(cur, (list, tuple, set)):
+            cid = id(cur)
+            if cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            stack.extend(cur)
+    return False
+
+
+def _scrub_utf8_surrogates(text: Any) -> str:
+    s = str(text or "")
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in s):
+        return s.encode("utf-8", "replace").decode("utf-8")
+    return s
+
+
+def _scrub_surrogates_obj(obj: Any, *, _depth: int = 0) -> Any:
+    if _depth > 64:
+        return "[NESTING_DEPTH_EXCEEDED]"
+    if isinstance(obj, str):
+        return _scrub_utf8_surrogates(obj)
+    if isinstance(obj, dict):
+        return {
+            _scrub_utf8_surrogates(k): _scrub_surrogates_obj(v, _depth=_depth + 1)
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_scrub_surrogates_obj(x, _depth=_depth + 1) for x in obj]
+    return obj
+
+
+def _norm_math_spec(raw: Any) -> str:
+    """Normalize whitespace while preserving math/arrow symbols (~, ↑, ↓, ≥, ≤, ≠, ±, +, -, *, /, ^, =, <, >, %, .) and case-sensitive SI prefixes (R3-NEW-P0-01, R6-1)."""
+    raw_s = unicodedata.normalize("NFKC", str(raw or "")).replace("\u2212", "-")
+    if not raw_s.strip():
+        return ""
+    si_sig = ",".join(_CASE_SENSITIVE_SI_SPEC_RE.findall(raw_s))
+    cleaned = re.sub(
+        r"[^a-z0-9\u4e00-\u9fff+\-*/^=<>%~.\u00b1\u2190-\u21ff\u2248\u2260\u2264\u2265()_]+",
+        " ",
+        raw_s.lower(),
+    ).strip()
+    base = re.sub(r"\s+", " ", cleaned)
+    return f"{base}|si:{si_sig}" if si_sig else base
+
+
+_MISSING_CELL_TOKENS: frozenset[str] = frozenset(
+    {"", "na", "n/a", "nan", "null", "none", "nil", ".", "-", "--", "missing", "nd"}
+)
+
+
+def _scan_delimited_structure_only(
+    fpath: Path,
+    *,
+    explicit_unit_col: str | None = None,
+) -> dict[str, Any]:
+    """Pure-stdlib pre-split header & unit-column cardinality scan for CSV/TSV/TXT without parsing outcome values (C-P1-05)."""
+    if not fpath.is_file():
+        return {"status": "error", "row_count": 0, "column_count": 0, "columns": []}
+
+    raw_bytes = fpath.read_bytes()
+    text = raw_bytes.decode("utf-8-sig", errors="replace")
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return {"status": "complete", "row_count": 0, "column_count": 0, "columns": []}
+
+    ext = fpath.suffix.lower()
+    if ext == ".tsv":
+        delim = "\t"
+    elif ext == ".csv":
+        delim = ","
+    else:
+        sample = "\n".join(lines[:10])
+        if "\t" in lines[0]:
+            delim = "\t"
+        elif ";" in lines[0] and "," not in lines[0]:
+            delim = ";"
+        else:
+            try:
+                dialect = csv.Sniffer().sniff(sample, delimiters=",\t;|")
+                delim = dialect.delimiter
+            except csv.Error:
+                delim = ","
+
+    reader = csv.reader(lines, delimiter=delim)
+    raw_headers = next(reader, [])
+    headers = [h.strip() for h in raw_headers]
+    while headers and not headers[-1]:
+        headers.pop()
+    if not headers:
+        return {"status": "complete", "row_count": 0, "column_count": 0, "columns": []}
+
+    approved_lower = {u.lower() for u in UNIT_CANDIDATE_PRIORITY}
+    if explicit_unit_col and explicit_unit_col.strip():
+        approved_lower.add(explicit_unit_col.strip().lower())
+
+    n_cols = len(headers)
+    missing_counts = [0] * n_cols
+    exp_low_clean = explicit_unit_col.strip().lower() if (explicit_unit_col and explicit_unit_col.strip()) else ""
+    approved_levels: dict[int, set[str]] = {
+        idx: set()
+        for idx, h in enumerate(headers)
+        if (h.lower() in approved_lower and h.lower() not in _OBSERVATION_ID_BLACKLIST)
+        or (exp_low_clean and h.lower() == exp_low_clean)
+    }
+    row_count = 0
+    for row in reader:
+        if not any(cell.strip() for cell in row):
+            continue
+        row_count += 1
+        for idx in range(n_cols):
+            val = row[idx].strip() if idx < len(row) else ""
+            if val.lower() in _MISSING_CELL_TOKENS:
+                missing_counts[idx] += 1
+            elif idx in approved_levels:
+                approved_levels[idx].add(re.sub(r"\s+", " ", val).casefold())
+
+    cols_out: list[dict[str, Any]] = []
+    for idx, h in enumerate(headers):
+        miss_rate = round(missing_counts[idx] / row_count, 4) if row_count > 0 else 0.0
+        eff_levels: int | None = len(approved_levels[idx]) if idx in approved_levels else None
+        cols_out.append(
+            {
+                "name": h,
+                "inferred_kind": "identifier_or_text" if idx in approved_levels else "structure_only_redacted",
+                "missing_count": missing_counts[idx],
+                "missing_rate": miss_rate,
+                "effective_distinct_levels": eff_levels,
+                "is_constant": (eff_levels == 1) if (eff_levels is not None and row_count > 0) else None,
+                "suspected_sentinel_count": 0,
+                "unparsed_token_count": 0,
+                "numeric_summary": None,
+            }
+        )
+
+    return {
+        "status": "complete",
+        "format": "csv",
+        "row_count": row_count,
+        "column_count": n_cols,
+        "columns": cols_out,
+        "candidate_structures": [],
+        "xlsx_formulas": [],
+    }
 
 
 class PhaseController:
@@ -369,12 +699,14 @@ class PhaseController:
                 paused = True
             elif kind in {"decide", "decision_reply"} and payload.get("decision_id") and payload.get("reply_text"):
                 gov = self._get_pi_governance()
-                gov.record_decision_reply(
+                _call_flexible(
+                    gov.record_decision_reply,
                     state,
                     decision_id=str(payload["decision_id"]),
                     reply_text=str(payload["reply_text"]),
                     chosen_option=payload.get("chosen_option"),
                     reply_source=str(payload.get("reply_source", "DIRECT_TERMINAL")),
+                    explicit_approved=payload.get("explicit_approved"),
                     scheduler=self.scheduler,
                 )
 
@@ -454,17 +786,22 @@ class PhaseController:
             if isinstance(ag_entry, dict):
                 ag_entry["availability"] = res.status
                 ag_entry["circuit_open"] = True
+        if res.transport != "host_bridge" and float(res.duration_s or 0.0) > 0.0:
+            usage = state.setdefault("resource_usage", {})
+            usage["wall_clock_s"] = round(float(usage.get("wall_clock_s", 0.0)) + float(res.duration_s), 4)
         if (
             res.status != TaskStatus.AWAITING_HOST.value
             and res.transport != "host_bridge"
             and res.exit_code is not None
             and res.status not in _UNCHARGED_UNAVAILABLE_STATUSES
         ):
+            billable_attempts = max(1, int(res.attempts or 1))
+            extra_retries = max(0, billable_attempts - 1)
             usage = state.setdefault("resource_usage", {})
-            usage["agent_calls_used"] = int(usage.get("agent_calls_used", 0)) + 1
-            usage["wall_clock_s"] = round(float(usage.get("wall_clock_s", 0.0)) + float(res.duration_s), 4)
+            usage["agent_calls_used"] = int(usage.get("agent_calls_used", 0)) + billable_attempts
+            usage["retries_used"] = int(usage.get("retries_used", 0)) + extra_retries
             if is_falsification:
-                usage["falsification_calls_used"] = int(usage.get("falsification_calls_used", 0)) + 1
+                usage["falsification_calls_used"] = int(usage.get("falsification_calls_used", 0)) + billable_attempts
                 limits = (
                     BudgetLimits.from_dict(usage.get("limits", {}))
                     if usage.get("limits")
@@ -474,6 +811,244 @@ class PhaseController:
                     0,
                     limits.falsification_reserve_calls - int(usage["falsification_calls_used"]),
                 )
+
+    def _cached_turn_integrity_ok(self, cached_entry: dict[str, Any]) -> bool:
+        """Verify cached scientific response digest AND archived raw CLI/host log SHA-256 on disk before reuse (C-P1-03)."""
+        out_txt = cached_entry.get("output_text")
+        if not isinstance(out_txt, str) or not out_txt.strip() or _contains_unpaired_surrogate(out_txt):
+            return False
+        exp_out_sha = str(cached_entry.get("output_sha256") or "").strip()
+        if not exp_out_sha or sha256_text(out_txt) != exp_out_sha:
+            return False
+        transport = str(cached_entry.get("transport") or "").strip().lower()
+        raw_p = str(cached_entry.get("raw_stdout_path") or "").strip()
+        raw_sha = str(cached_entry.get("raw_stdout_sha256") or "").strip()
+        if transport == "host_bridge":
+            if raw_p:
+                p_hb = Path(raw_p)
+                res_hb = p_hb if p_hb.is_absolute() else (self.workspace.workspace_root / p_hb)
+                if not res_hb.is_file():
+                    return False
+                if raw_sha:
+                    try:
+                        if sha256_bytes(res_hb.read_bytes()) != raw_sha:
+                            return False
+                    except OSError:
+                        return False
+            return True
+        if not raw_p or not raw_sha:
+            return False
+        p_cand = Path(raw_p)
+        resolved = p_cand if p_cand.is_absolute() else (self.workspace.workspace_root / p_cand)
+        if not resolved.is_file():
+            return False
+        try:
+            return sha256_bytes(resolved.read_bytes()) == raw_sha
+        except OSError:
+            return False
+
+    def _dispatch_agent_task(
+        self,
+        provider: str,
+        task: AgentTask,
+        *,
+        state: dict[str, Any],
+        limits: BudgetLimits,
+        is_falsification: bool = False,
+    ) -> AgentResult:
+        """Execute an adapter task under exact reserve/wall-clock retry guards and verify raw log SHA-256 integrity (C-P1-03, NEW-P1-01, B-P1-15, C-P1-23)."""
+        usage = state.setdefault("resource_usage", {})
+        calls_used = int(usage.get("agent_calls_used", 0))
+        fals_used = int(usage.get("falsification_calls_used", 0))
+        wall_used = float(usage.get("wall_clock_s", 0.0))
+        total_calls_left = max(0, int(limits.max_agent_calls) - calls_used)
+        if is_falsification:
+            permitted_calls_left = total_calls_left
+        else:
+            reserve_rem = max(0, int(limits.falsification_reserve_calls) - fals_used)
+            permitted_calls_left = max(0, total_calls_left - reserve_rem)
+            if task.metadata.get("is_new_exploration"):
+                exp_cap = max(1, int(limits.max_agent_calls * limits.exploration_freeze_fraction))
+                permitted_calls_left = min(permitted_calls_left, max(0, exp_cap - calls_used))
+
+        wall_left = float(limits.max_wall_clock_s) - wall_used
+        if wall_left <= 0.0 or permitted_calls_left <= 0:
+            return AgentResult(
+                task_id=task.task_id,
+                agent_name=provider,
+                family="UNVERIFIED",
+                status=Availability.TIMEOUT.value if wall_left <= 0.0 else Availability.RATE_LIMITED_TRANSIENT.value,
+                output_text=None,
+                exit_code=None,
+                requested_model=None,
+                reported_model=None,
+                transport="budget_guard",
+                context_kind="FRESH_PROCESS",
+                file_reach="NONE",
+                error_detail="BUDGET_EXHAUSTED_DECISION_D: zero remaining wall-clock or non-reserve call budget.",
+                attempts=0,
+            )
+
+        capped_timeout = max(1, min(int(task.timeout_s), int(math.ceil(wall_left))))
+        updated_meta = {
+            **dict(task.metadata),
+            "allow_transient_retry": bool(permitted_calls_left >= 2 and wall_left > 5.0),
+            "remaining_call_allowance": permitted_calls_left,
+        }
+        task = dataclasses.replace(task, timeout_s=capped_timeout, metadata=updated_meta)
+
+        res = self.registry.run_task(provider, task)
+
+        # C-P1-03 & NEW-P1-01: Require verified on-disk raw log & SHA-256 on succeeded CLI runs using dataclasses.replace
+        if res.succeeded:
+            if res.transport != "host_bridge" and (not res.raw_stdout_path or not res.raw_stdout_sha256):
+                res = dataclasses.replace(
+                    res,
+                    status=Availability.FAILED_UNCLASSIFIED.value,
+                    output_text=None,
+                    error_detail="RAW_LOG_MISSING: succeeded CLI task lacked raw_stdout_path or raw_stdout_sha256",
+                )
+            elif res.raw_stdout_path:
+                raw_cand = Path(res.raw_stdout_path)
+                resolved_log = (
+                    raw_cand if raw_cand.is_absolute() else (self.workspace.workspace_root / raw_cand)
+                )
+                if not resolved_log.is_file():
+                    res = dataclasses.replace(
+                        res,
+                        status=Availability.FAILED_UNCLASSIFIED.value,
+                        output_text=None,
+                        error_detail=f"RAW_LOG_MISSING: expected raw log at {res.raw_stdout_path}",
+                    )
+                elif res.raw_stdout_sha256:
+                    raw_bytes = resolved_log.read_bytes()
+                    actual_log_sha = sha256_bytes(raw_bytes)
+                    if actual_log_sha != res.raw_stdout_sha256:
+                        res = dataclasses.replace(
+                            res,
+                            status=Availability.FAILED_UNCLASSIFIED.value,
+                            output_text=None,
+                            error_detail=(
+                                f"RAW_LOG_SHA256_MISMATCH: expected {res.raw_stdout_sha256}, got {actual_log_sha}"
+                            ),
+                        )
+                    else:
+                        ws_resolved = self.workspace.workspace_root.resolve()
+                        try:
+                            rel_log = resolved_log.resolve().relative_to(ws_resolved).as_posix()
+                        except ValueError:
+                            safe_tid = re.sub(r"[^A-Za-z0-9_.\-]+", "_", str(task.task_id))[:80]
+                            arch_rel = f"_internal/raw_logs/{safe_tid}_{actual_log_sha[:12]}.log"
+                            atomic_write_bytes(self.workspace.workspace_root / arch_rel, raw_bytes)
+                            rel_log = arch_rel
+                        res = dataclasses.replace(res, raw_stdout_path=rel_log)
+
+        self._record_agent_session(state, task, res, is_falsification=is_falsification)
+        return res
+
+    def bump_question_estimand_version(
+        self,
+        state: dict[str, Any],
+        question_id: str,
+        new_estimand: str,
+        *,
+        reason: str = "Reframed estimand specification",
+        actor: str = "coordinator",
+        adopted_hypotheses: list[dict[str, Any]] | None = None,
+    ) -> int:
+        """Persist estimand bump to journal FIRST, then clear version-scoped literature/pilot/confirmation/verdict state (NEW-P1-02, C-P1-20)."""
+        del actor
+        clean_est = str(new_estimand or "").strip()
+        if not clean_est:
+            raise ValueError("new_estimand must be non-empty when bumping estimand_version.")
+        target_q = next(
+            (q for q in state.get("candidate_questions", []) if q.get("question_id") == question_id),
+            None,
+        )
+        if target_q is None:
+            raise KeyError(f"Unknown question_id '{question_id}' in candidate_questions.")
+        prev_ver = int(target_q.get("estimand_version", 1))
+        prev_est = str(target_q.get("estimand") or "")
+        next_ver = prev_ver + 1
+        rev_now = int(state.get("execution_disclosure", {}).get("state_revision", 0))
+
+        # NEW-B-P0-02, NEW-P1-02 & R6-2: Write durable estimand revision (with adopted_hypotheses) to append-only journal BEFORE mutating state!
+        self.ledgers.append_estimand_revision(
+            question_id=question_id,
+            previous_version=prev_ver,
+            estimand_version=next_ver,
+            estimand=clean_est,
+            previous_estimand=prev_est,
+            independent_unit=target_q.get("independent_unit"),
+            estimand_id=str(target_q.get("estimand_id") or f"EST_{question_id}"),
+            prediction_wedge=target_q.get("prediction_wedge"),
+            adopted_hypotheses=adopted_hypotheses,
+            reason=reason,
+            project_id=state.get("project_id"),
+            state_revision=rev_now,
+        )
+
+        target_q["estimand"] = clean_est
+        target_q["estimand_version"] = next_ver
+        target_q.pop("estimand_recovery_incomplete", None)
+        for stale_design_k in (
+            "phase5_decision_rule",
+            "mvt_and_negative_control",
+            "driver_col",
+            "response_col",
+            "table_name",
+            "target_level",
+            "test_design_incomplete",
+        ):
+            target_q.pop(stale_design_k, None)
+        target_q["literature_status"] = "PENDING"
+        target_q["originality_status"] = "UNVERIFIED"
+        target_q["pilot_screening_status"] = "UNTESTED"
+        target_q["pilot_estimand_version"] = None
+        target_q["confirmation_status"] = "UNCONFIRMED"
+        target_q["falsification_completed"] = False
+        target_q["falsified_estimand_version"] = None
+        target_q["falsification_checks"] = {}
+        target_q["verdict"] = None
+        target_q["gates_g1_g4"] = {
+            "G1": GateStatus.UNKNOWN.value,
+            "G2": GateStatus.UNKNOWN.value,
+            "G3": GateStatus.UNKNOWN.value,
+            "G4": GateStatus.UNKNOWN.value,
+        }
+        target_q["diagnostics_d05_d15"] = {}
+
+        # C-P1-20: Clear stale unversioned or prior-version disagreements for question_id
+        state["unresolved_disagreements"] = [
+            d
+            for d in state.get("unresolved_disagreements", [])
+            if d.get("question_id") != question_id or int(d.get("estimand_version") or prev_ver) == next_ver
+        ]
+
+        # C-P1-20: Only adopt explicitly supplied revised hypotheses for next_ver (never silently clone stale predictions!)
+        if adopted_hypotheses:
+            active_hyps = state.setdefault("active_hypotheses", [])
+            existing_next = {
+                str(h.get("hypothesis_id"))
+                for h in active_hyps
+                if h.get("question_id") == question_id and int(h.get("estimand_version", 0)) == next_ver
+            }
+            for idx_h, hyp in enumerate(adopted_hypotheses, start=1):
+                if isinstance(hyp, dict) and str(hyp.get("statement") or "").strip():
+                    new_hid = str(hyp.get("hypothesis_id") or f"{question_id}_H{idx_h}_V{next_ver}")
+                    if new_hid not in existing_next:
+                        active_hyps.append(
+                            {
+                                **dict(hyp),
+                                "hypothesis_id": new_hid,
+                                "question_id": question_id,
+                                "estimand_version": next_ver,
+                            }
+                        )
+                        existing_next.add(new_hid)
+
+        self.state_store.save(state)
+        return next_ver
 
     def _outcome(
         self,
@@ -576,10 +1151,10 @@ class PhaseController:
 
         mpath = self.workspace.workspace_root / "_internal" / "raw_asset_manifest.json"
         prev_manifest = self._load_baseline_manifest()
-        if mpath.exists() and prev_manifest is None:
+        if (mpath.exists() or state.get("data_versions")) and prev_manifest is None:
             state["project_status"] = ProjectStatus.BLOCKED.value
             state["next_actions"] = [
-                "Baseline _internal/raw_asset_manifest.json is corrupted; inspect raw data integrity before resuming."
+                "Baseline _internal/raw_asset_manifest.json is missing or corrupted; inspect raw data integrity before resuming."
             ]
             self.state_store.save(state)
             return self._outcome(
@@ -587,11 +1162,15 @@ class PhaseController:
                 EXIT_BLOCKED,
                 state,
                 artifacts,
-                "Blocked: unreadable _internal/raw_asset_manifest.json.",
+                "Blocked: missing or unreadable _internal/raw_asset_manifest.json.",
             )
 
         next_ver = len(state.get("data_versions", [])) + 1
-        fp = self.workspace.fingerprint_raw_assets(prev_manifest, version_index=next_ver)
+        fp = self.workspace.fingerprint_raw_assets(
+            prev_manifest,
+            force_rehash=(prev_manifest is not None),
+            version_index=next_ver,
+        )
         if prev_manifest is not None and (fp["modified_files"] or fp["removed_files"]):
             violations = sorted(set(fp["modified_files"]) | set(fp["removed_files"]))
             state["project_status"] = ProjectStatus.BLOCKED.value
@@ -703,18 +1282,32 @@ class PhaseController:
         )
 
     def _build_quick_header_memory_profile(self, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Extract unit-checked header concepts and unit counts without computing outcome correlations."""
+        """Extract unit-checked header concepts and unit counts without computing outcome correlations (C-P1-05)."""
         profile_table = _load_profile_table_fn()
+        explicit_u = str((cfg or {}).get("unit_column") or (cfg or {}).get("holdout_unit_column") or "").strip() or None
         variables: list[dict[str, Any]] = []
         structure_profiles: dict[str, dict[str, Any]] = {}
         total_rows = 0
         for fpath in self.workspace.iter_raw_files():
-            if fpath.suffix.lower() in {".csv", ".tsv", ".xlsx"}:
+            ext = fpath.suffix.lower()
+            is_tab_txt = False
+            if ext == ".txt":
+                is_tab_txt, _ = is_tabular_text_or_json(fpath)
+            if ext in {".csv", ".tsv", ".xlsx"} or is_tab_txt:
                 rel = fpath.relative_to(self.workspace.data_dir).as_posix()
-                res = profile_table(fpath, structure_only=True)
+                if ext == ".xlsx":
+                    res = _call_flexible(
+                        profile_table,
+                        fpath,
+                        group_col=explicit_u,
+                        design_columns=list(UNIT_CANDIDATE_PRIORITY),
+                        structure_only=True,
+                    )
+                else:
+                    res = _scan_delimited_structure_only(fpath, explicit_unit_col=explicit_u)
                 structure_profiles[rel] = res
                 if res.get("status") == "complete":
-                    total_rows += int(res.get("row_count", 0))
+                    total_rows += int(res.get("row_count") or 0)
                     for col in res.get("columns", []):
                         cname = str(col.get("name", ""))
                         unit_hint, stripped_stem = _infer_unit_and_stem_from_colname(cname)
@@ -731,7 +1324,7 @@ class PhaseController:
             for prof in structure_profiles.values():
                 for col in prof.get("columns", []):
                     if str(col.get("name", "")).lower() == unit_col.lower():
-                        max_lv = max(max_lv, int(col.get("effective_distinct_levels", 0)))
+                        max_lv = max(max_lv, int(col.get("effective_distinct_levels") or 0))
             if max_lv > 0:
                 n_ind_units = max_lv
 
@@ -863,26 +1456,44 @@ class PhaseController:
             state_revision=rev_now,
         )
 
+        explicit_u = str(cfg.get("unit_column") or cfg.get("holdout_unit_column") or "").strip() or None
         structure_profiles: dict[str, dict[str, Any]] = {}
-        for rel in csv_relpaths + xlsx_relpaths:
-            sprof = profile_table(self.workspace.data_dir / rel, structure_only=True)
-            structure_profiles[rel] = sprof
+        for rel in csv_relpaths:
+            structure_profiles[rel] = _scan_delimited_structure_only(
+                self.workspace.data_dir / rel,
+                explicit_unit_col=explicit_u,
+            )
+        for rel in xlsx_relpaths:
+            structure_profiles[rel] = _call_flexible(
+                profile_table,
+                self.workspace.data_dir / rel,
+                group_col=explicit_u,
+                design_columns=list(UNIT_CANDIDATE_PRIORITY),
+                structure_only=True,
+            )
 
         chosen_unit_col = self._select_independent_unit_column(structure_profiles, cfg)
 
-        # Steps 4 & 5: Linked-table independent-unit holdout split across CSV/TSV/XLSX (B9)
+        # Steps 4 & 5: Linked-table independent-unit holdout split across CSV/TSV/XLSX (B9, C-P0-06, C-P0-07)
         order_trace.append("4_independent_unit_holdout_split")
         hold_state = self.ledgers.derive_holdout_state()
         splittable_relpaths = sorted(csv_relpaths + xlsx_relpaths)
         split_meta: dict[str, Any]
         if hold_state["status"] == HoldoutStatus.NONE.value:
             if chosen_unit_col and splittable_relpaths:
-                split_meta = self.workspace.plan_and_materialize_holdout_split(
-                    tabular_relpaths=splittable_relpaths,
-                    unit_column=chosen_unit_col,
-                    holdout_fraction=float(cfg.get("holdout_fraction", 0.25)),
-                    min_total_units=int(cfg.get("min_total_units", 8)),
-                )
+                split_kwargs: dict[str, Any] = {
+                    "tabular_relpaths": splittable_relpaths,
+                    "unit_column": chosen_unit_col,
+                    "holdout_fraction": float(cfg.get("holdout_fraction", 0.25)),
+                    "min_total_units": int(cfg.get("min_total_units", 8)),
+                }
+                if isinstance(cfg.get("join_key_map"), dict):
+                    split_kwargs["join_key_map"] = dict(cfg["join_key_map"])
+                if isinstance(cfg.get("unit_column_aliases"), dict):
+                    split_kwargs["unit_column_aliases"] = dict(cfg["unit_column_aliases"])
+                if cfg.get("holdout_seed") is not None:
+                    split_kwargs["seed"] = int(cfg["holdout_seed"])
+                split_meta = self.workspace.plan_and_materialize_holdout_split(**split_kwargs)
                 order_trace.append("5_materialize_discovery_partition")
                 self.ledgers.append_holdout_event(
                     action="INIT_SPLIT",
@@ -893,6 +1504,8 @@ class PhaseController:
                     note=str(split_meta.get("reason", "Linked-table discovery/holdout split completed.")),
                     state_revision=rev_now,
                 )
+                if split_meta["status"] == HoldoutStatus.LOCKED.value:
+                    self.workspace.verify_discovery_partition_manifest()
             else:
                 order_trace.append("5_materialize_discovery_partition_not_feasible")
                 split_meta = {
@@ -911,20 +1524,45 @@ class PhaseController:
                 )
         else:
             order_trace.append("5_reuse_existing_holdout_partition")
-            part_dir = self.workspace.workspace_root / "_internal" / "partitions" / "discovery"
-            mat_files = (
-                [p.relative_to(part_dir).as_posix() for p in sorted(part_dir.rglob("*")) if p.is_file()]
-                if part_dir.is_dir()
-                else []
-            )
-            split_meta = {
-                "status": hold_state["status"],
-                "unit_column": hold_state["unit_column"],
-                "materialized_discovery_files": mat_files,
-                "unsplittable_files": [
-                    r for r in (splittable_relpaths + tabular_json_relpaths) if r not in mat_files
-                ],
-            }
+            if hold_state["status"] in {
+                HoldoutStatus.LOCKED.value,
+                HoldoutStatus.OPENED.value,
+                HoldoutStatus.SPENT.value,
+            }:
+                try:
+                    verified_disc = self.workspace.verify_discovery_partition_manifest()
+                except (ValueError, OrchestrationError) as exc:
+                    state["project_status"] = ProjectStatus.BLOCKED.value
+                    state["next_actions"] = [f"Sealed discovery partition integrity check failed: {exc}"]
+                    self.state_store.save(state)
+                    return self._outcome(
+                        PhaseId.PHASE_1_DATA_AUDIT,
+                        EXIT_BLOCKED,
+                        state,
+                        artifacts,
+                        f"Blocked: sealed discovery partition manifest verification failed ({exc}).",
+                    )
+                mat_files = sorted(verified_disc.get("files", {}).keys())
+                rel_map = dict(verified_disc.get("materialized_relpath_map") or {})
+                covered_by_map = set(rel_map.keys()) | set(mat_files)
+                split_meta = {
+                    "status": hold_state["status"],
+                    "unit_column": verified_disc.get("unit_column") or hold_state["unit_column"],
+                    "materialized_discovery_files": mat_files,
+                    "materialized_relpath_map": rel_map,
+                    "discovery_unit_count": verified_disc.get("discovery_unit_count", "N/A"),
+                    "holdout_unit_count": verified_disc.get("holdout_unit_count", 0),
+                    "unsplittable_files": [
+                        r for r in (splittable_relpaths + tabular_json_relpaths) if r not in covered_by_map
+                    ],
+                }
+            else:
+                split_meta = {
+                    "status": hold_state["status"],
+                    "unit_column": hold_state["unit_column"],
+                    "materialized_discovery_files": [],
+                    "unsplittable_files": sorted(splittable_relpaths + tabular_json_relpaths),
+                }
 
         inv_rel_map = {
             str(mat_r): str(src_r)
@@ -997,6 +1635,8 @@ class PhaseController:
                 s_only["partition_profiled"] = "structure_only_withheld"
                 discovery_profiles[rel] = s_only
         else:
+            if splittable_relpaths:
+                overall_exposure = ExposureStatus.PARTIAL.value
             for rel in splittable_relpaths:
                 dprof = profile_table(
                     self.workspace.data_dir / rel,
@@ -1044,6 +1684,20 @@ class PhaseController:
             ]
         )
 
+        dropped_rows_clean = {
+            sanitize_asset_display_name(Path(k).name)[0]: int(v)
+            for k, v in (split_meta.get("dropped_missing_unit_rows") or {}).items()
+            if v
+        }
+        # P2-3: Emit integer merge counts only so raw holdout unit IDs never leak into FACTS_ONLY_BRIEF.md or DATA_LIMITATIONS.md
+        merges_clean = {
+            sanitize_asset_display_name(Path(k).name)[0]: (len(v) if isinstance(v, (dict, list, set, tuple)) else int(bool(v)))
+            for k, v in (split_meta.get("canonical_unit_merges") or {}).items()
+            if v
+        }
+        split_meta["dropped_missing_unit_rows_clean"] = dropped_rows_clean
+        split_meta["canonical_unit_merges_clean"] = merges_clean
+
         self._write_phase1_companion_markdowns(design_facts_list, discovery_profiles, split_meta)
         artifacts.extend(
             [
@@ -1055,16 +1709,6 @@ class PhaseController:
 
         # Step 7: Structured allow-list FACTS_ONLY_BRIEF.md + BRIEF_ONLY structure-only companion (D25, B11, A-P2-12)
         order_trace.append("7_structured_facts_only_brief")
-        dropped_rows_clean = {
-            sanitize_asset_display_name(Path(k).name)[0]: v
-            for k, v in (split_meta.get("dropped_missing_unit_rows") or {}).items()
-            if v
-        }
-        merges_clean = {
-            sanitize_asset_display_name(Path(k).name)[0]: v
-            for k, v in (split_meta.get("canonical_unit_merges") or {}).items()
-            if v
-        }
         provenance_meta = {
             "exposure_status": overall_exposure,
             "holdout_status": split_meta["status"],
@@ -1132,32 +1776,107 @@ class PhaseController:
         structure_profiles: dict[str, dict[str, Any]],
         cfg: dict[str, Any],
     ) -> str | None:
-        explicit = cfg.get("unit_column") or cfg.get("holdout_unit_column")
-        if explicit:
-            return str(explicit).strip()
+        obs_token_blacklist = {
+            "row",
+            "rowid",
+            "obs",
+            "observation",
+            "record",
+            "measurement",
+            "reading",
+            "entry",
+            "specimen",
+            "subsample",
+            "uuid",
+            "guid",
+            "index",
+            "seq",
+        }
+        priority_low = {u.lower() for u in UNIT_CANDIDATE_PRIORITY}
+        unit_stem_set = {
+            "watershed",
+            "catchment",
+            "basin",
+            "site",
+            "station",
+            "block",
+            "transect",
+            "plot",
+            "subplot",
+            "quadrat",
+            "chamber",
+            "collar",
+            "core",
+            "mesocosm",
+            "microcosm",
+            "lake",
+            "reach",
+            "paddock",
+            "enclosure",
+            "stand",
+        }
 
-        col_table_counts: dict[str, int] = {}
         col_max_levels: dict[str, int] = {}
+        col_has_obs_row_eq: dict[str, bool] = {}
+        col_has_repeated_rows: dict[str, bool] = {}
         original_case: dict[str, str] = {}
 
         for prof in structure_profiles.values():
             if prof.get("status") != "complete":
                 continue
+            r_cnt = int(prof.get("row_count") or 0)
             for col in prof.get("columns", []):
-                cname = str(col.get("name", ""))
+                cname = str(col.get("name", "")).strip()
+                if not cname:
+                    continue
                 clow = cname.lower()
                 original_case.setdefault(clow, cname)
-                col_table_counts[clow] = col_table_counts.get(clow, 0) + 1
-                col_max_levels[clow] = max(col_max_levels.get(clow, 0), int(col.get("effective_distinct_levels", 0)))
+                raw_lv = col.get("effective_distinct_levels")
+                lv = int(raw_lv) if isinstance(raw_lv, int) and not isinstance(raw_lv, bool) else 0
+                col_max_levels[clow] = max(col_max_levels.get(clow, 0), lv)
+                if r_cnt >= 2 and lv == r_cnt:
+                    col_has_obs_row_eq[clow] = True
+                elif r_cnt >= 2 and 2 <= lv < r_cnt:
+                    col_has_repeated_rows[clow] = True
+
+        # A metadata lookup table where plot_id is 1-row-per-plot must NOT poison plot_id when a measurement table has repeated rows per plot!
+        col_is_obs_cardinality = {
+            clow: bool(is_eq and not col_has_repeated_rows.get(clow, False))
+            for clow, is_eq in col_has_obs_row_eq.items()
+        }
+
+        has_coarser_priority_unit = any(
+            u_cand.lower() in col_max_levels
+            and col_max_levels[u_cand.lower()] >= 2
+            and not col_is_obs_cardinality.get(u_cand.lower(), False)
+            for u_cand in UNIT_CANDIDATE_PRIORITY
+        )
+
+        explicit = cfg.get("unit_column") or cfg.get("holdout_unit_column")
+        if explicit:
+            exp_clean = str(explicit).strip()
+            exp_low = exp_clean.lower()
+            exp_tokens = {t for t in re.split(r"[^a-z0-9]+", exp_low) if t}
+            if cfg.get("pi_attested_unit_column") is True:
+                return exp_clean
+            # C-P0-06: Reject observation/UUID identifiers or unattested non-sampling-unit columns!
+            if exp_low in _OBSERVATION_ID_BLACKLIST or bool(exp_tokens & obs_token_blacklist):
+                return None
+            has_recognized_unit_stem = exp_low in priority_low or bool(exp_tokens & unit_stem_set)
+            if not has_recognized_unit_stem:
+                return None
+            if col_is_obs_cardinality.get(exp_low, False) and has_coarser_priority_unit:
+                return None
+            return exp_clean
 
         for cand in UNIT_CANDIDATE_PRIORITY:
             clow = cand.lower()
             if clow in col_max_levels and col_max_levels[clow] >= 2:
+                if has_coarser_priority_unit and col_is_obs_cardinality.get(clow, False):
+                    continue
                 return original_case[clow]
 
-        for clow, levels in sorted(col_max_levels.items(), key=lambda kv: (-col_table_counts[kv[0]], -kv[1])):
-            if (clow.endswith("_id") or clow.endswith("id")) and 4 <= levels <= 5000:
-                return original_case[clow]
+        # C-P0-06: Do NOT fall back to arbitrary *_id columns (e.g. row_id / obs_id / measurement_uuid)
         return None
 
     def _build_variable_and_raw_anomaly_tables(
@@ -1186,24 +1905,24 @@ class PhaseController:
                         "xlsx_formula_pattern": f_pat,
                     }
                 )
-                if int(col.get("suspected_sentinel_count", 0)) > 0:
+                if int(col.get("suspected_sentinel_count") or 0) > 0:
                     anomaly_rows.append(
                         {
                             "anomaly_id": f"ANM_{len(anomaly_rows) + 1:03d}",
                             "source_table": disp_table,
                             "location_or_column": cname,
-                            "raw_observation": f"{col['suspected_sentinel_count']} cell(s) match numeric sentinel code values.",
+                            "raw_observation": f"{int(col.get('suspected_sentinel_count') or 0)} cell(s) match numeric sentinel code values.",
                             "structural_check_performed": "numeric_sentinel_value_scan",
                             "phase2_triage_status": "PENDING_PHASE2_AGENT_TRIAGE",
                         }
                     )
-                if int(col.get("unparsed_token_count", 0)) > 0:
+                if int(col.get("unparsed_token_count") or 0) > 0:
                     anomaly_rows.append(
                         {
                             "anomaly_id": f"ANM_{len(anomaly_rows) + 1:03d}",
                             "source_table": disp_table,
                             "location_or_column": cname,
-                            "raw_observation": f"{col['unparsed_token_count']} non-numeric token(s) in numeric column.",
+                            "raw_observation": f"{int(col.get('unparsed_token_count') or 0)} non-numeric token(s) in numeric column.",
                             "structural_check_performed": "mixed_token_censoring_scan",
                             "phase2_triage_status": "PENDING_PHASE2_AGENT_TRIAGE",
                         }
@@ -1259,15 +1978,23 @@ class PhaseController:
             f"- **Reserved Holdout Unit Count**: `{split_meta.get('holdout_unit_count', 0)}`\n"
         )
         unsplittable = split_meta.get("unsplittable_files") or []
-        dropped_rows = split_meta.get("dropped_missing_unit_rows") or {}
-        canon_merges = split_meta.get("canonical_unit_merges") or {}
+        dropped_rows = split_meta.get("dropped_missing_unit_rows_clean") or {
+            sanitize_asset_display_name(Path(k).name)[0]: int(v)
+            for k, v in (split_meta.get("dropped_missing_unit_rows") or {}).items()
+            if v
+        }
+        canon_merges = split_meta.get("canonical_unit_merges_clean") or {
+            sanitize_asset_display_name(Path(k).name)[0]: (len(v) if isinstance(v, (dict, list, set, tuple)) else int(bool(v)))
+            for k, v in (split_meta.get("canonical_unit_merges") or {}).items()
+            if v
+        }
         quarantined_total = sum(int(df.get("quarantined_count", 0)) for df in design_facts_list)
         limits_md = (
             "# Data Limitations & Contamination Audit\n\n"
             f"- **Quarantined Conclusion/Outcome Sentences in Docs**: `{quarantined_total}`\n"
             f"- **Unsplittable / Structure-Only Withheld Files**: {', '.join(unsplittable) if unsplittable else 'None'}\n"
             f"- **Rows Excluded From Split Due to Missing Unit Key**: `{dropped_rows}`\n"
-            f"- **Canonicalized Multi-Spelling Unit Merges**: `{canon_merges}`\n"
+            f"- **Canonicalized Multi-Spelling Unit Merge Counts**: `{canon_merges}`\n"
         )
         base = self.workspace.workspace_root / "01_DATA_ASSETS"
         atomic_write_bytes(base / "DATA_LINEAGE.md", lineage_md.encode("utf-8"))
@@ -1437,14 +2164,17 @@ class PhaseController:
 
         canary_token = self.workspace.plant_and_get_canary()
         phase1_order_path = self.workspace.workspace_root / "_internal" / "phase1_execution_order.json"
-        base_exposure = ExposureStatus.COLD.value
+        # C-P2-03: Default conservatively to PARTIAL if phase1_execution_order.json is absent or unreadable
+        base_exposure = ExposureStatus.PARTIAL.value
         if phase1_order_path.is_file():
             try:
                 base_exposure = str(
-                    json.loads(phase1_order_path.read_text(encoding="utf-8")).get("overall_exposure", "COLD")
+                    json.loads(phase1_order_path.read_text(encoding="utf-8")).get(
+                        "overall_exposure", ExposureStatus.PARTIAL.value
+                    )
                 )
-            except json.JSONDecodeError:
-                base_exposure = ExposureStatus.COLD.value
+            except (OSError, json.JSONDecodeError):
+                base_exposure = ExposureStatus.PARTIAL.value
 
         limits = BudgetLimits.from_dict(state["resource_usage"]["limits"])
         artifacts: list[str] = []
@@ -1460,9 +2190,59 @@ class PhaseController:
                 base_exposure,
                 limits,
                 delivery_tier=delivery_tier,
+                cfg=cfg,
             )
 
+        c1_pkt_archive = self.workspace.workspace_root / "_internal" / "phase2_cycle1_packet.md"
+        c1_pkt_meta = self.workspace.workspace_root / "_internal" / "phase2_cycle1_packet.meta.json"
         proposals_map: dict[str, dict[str, Any]] = dict(fp_state.get("proposals") or {})
+        has_existing_c1_frozen = any(
+            isinstance(v, dict) and v.get("status") == "FROZEN" for v in proposals_map.values()
+        )
+        if has_existing_c1_frozen:
+            if not c1_pkt_archive.is_file():
+                raise FreezeGateViolationError(
+                    "Cannot resume Cycle 1: frozen proposals already exist in state, "
+                    "but archived _internal/phase2_cycle1_packet.md is missing (C-P1-01)."
+                )
+            # C-P1-01: Restore archived Cycle 1 blind packet on resume so every Cycle 1 provider receives the identical packet!
+            archived_c1_txt = c1_pkt_archive.read_text(encoding="utf-8")
+            archived_c1_sha = sha256_text(archived_c1_txt)
+            for ex_prov, ex_rec in proposals_map.items():
+                if isinstance(ex_rec, dict) and ex_rec.get("status") == "FROZEN":
+                    ex_pkt_sha = str(ex_rec.get("packet_sha256") or "").strip()
+                    if ex_pkt_sha and ex_pkt_sha != archived_c1_sha:
+                        raise FreezeGateViolationError(
+                            f"Cannot resume Cycle 1: frozen proposal '{ex_prov}' packet_sha256 ({ex_pkt_sha}) "
+                            f"conflicts with archived Cycle 1 packet ({archived_c1_sha}) (C-P1-01)."
+                        )
+            archived_c1_tier = ConsentTier.BRIEF_AND_AGGREGATES.value
+            meta_tier_valid = False
+            if c1_pkt_meta.is_file():
+                try:
+                    m_obj = json.loads(c1_pkt_meta.read_text(encoding="utf-8"))
+                    if isinstance(m_obj, dict) and str(m_obj.get("delivery_tier") or "") in CONSENT_TIER_RANK:
+                        archived_c1_tier = str(m_obj["delivery_tier"])
+                        meta_tier_valid = True
+                except (OSError, json.JSONDecodeError):
+                    meta_tier_valid = False
+            if not meta_tier_valid and no_agg_path.is_file():
+                no_agg_pkt, _ = self._build_phase2_packet(no_agg_path.read_text(encoding="utf-8"), state)
+                if sha256_text(no_agg_pkt) == archived_c1_sha:
+                    archived_c1_tier = ConsentTier.BRIEF_ONLY.value
+            if CONSENT_TIER_RANK.get(delivery_tier, 0) < CONSENT_TIER_RANK.get(archived_c1_tier, 0):
+                raise FreezeGateViolationError(
+                    f"Cannot resume Cycle 1: present consent tier '{delivery_tier}' is below archived Cycle 1 packet tier '{archived_c1_tier}' (C-P1-01)."
+                )
+            packet_text = archived_c1_txt
+            packet_sha = archived_c1_sha
+            delivery_tier = archived_c1_tier
+        else:
+            atomic_write_bytes(c1_pkt_archive, packet_text.encode("utf-8"))
+            atomic_write_json(
+                c1_pkt_meta,
+                {"cycle_id": 1, "packet_sha256": packet_sha, "delivery_tier": delivery_tier},
+            )
         seen_families: set[str] = set()
         for existing in proposals_map.values():
             if isinstance(existing, dict) and existing.get("status") == "FROZEN":
@@ -1513,6 +2293,11 @@ class PhaseController:
             if not can_run:
                 if budget_reason == "BUDGET_EXHAUSTED_DECISION_D":
                     budget_exhausted_seen = True
+                if budget_reason == "BUDGET_EXHAUSTED_DECISION_D" and not self._is_decision_d_held_by_pi(
+                    state.get("project_id")
+                ):
+                    proposals_map.pop(provider, None)
+                    continue
                 proposals_map[provider] = {
                     "status": "ABSENT",
                     "reason": budget_reason,
@@ -1538,8 +2323,7 @@ class PhaseController:
                     metadata={"required_consent_tier": delivery_tier},
                 )
                 self.scheduler.mark_running(task_id, state=state)
-                res = self.registry.run_task(provider, task)
-                self._record_agent_session(state, task, res)
+                res = self._dispatch_agent_task(provider, task, state=state, limits=limits)
             finally:
                 self.workspace.cleanup_staging_dir(staging)
 
@@ -1572,6 +2356,24 @@ class PhaseController:
                 self.scheduler.mark_completed(task_id, absent_recorded=True, state=state)
                 continue
 
+            # C-P1-06 & C-P1-10: Distinguish archived provider output from a valid structured scientific proposal!
+            try:
+                self._parse_single_proposal_text(provider, 1, res.output_text)
+            except ConservationError as parse_exc:
+                rej_rel = f"02_INDEPENDENT_DISCOVERY/{provider}/{provider.upper()}_UNPARSEABLE_OUTPUT.md"
+                atomic_write_bytes(self.workspace.workspace_root / rej_rel, res.output_text.encode("utf-8"))
+                artifacts.append(rej_rel)
+                proposals_map[provider] = {
+                    "status": "ABSENT",
+                    "reason": f"INVALID_PROPOSAL_STRUCTURE: {parse_exc}",
+                    "sha256": None,
+                    "frozen_relpath": None,
+                    "packet_sha256": packet_sha,
+                    "independence_record": None,
+                }
+                self.scheduler.mark_failed(task_id, f"INVALID_PROPOSAL_STRUCTURE: {parse_exc}", state=state)
+                continue
+
             canary_clean = not self._detect_canary_leak(res.output_text, canary_token)
             freeze_counter += 1
             agent_exposure = base_exposure
@@ -1599,10 +2401,15 @@ class PhaseController:
             agent_rel = f"02_INDEPENDENT_DISCOVERY/{provider}/{fname}"
             frozen_rel = f"02_INDEPENDENT_DISCOVERY/frozen/{fname}"
             frozen_disk_path = self.workspace.workspace_root / frozen_rel
+            raw_bytes = res.output_text.encode("utf-8")
+            response_sha = sha256_bytes(raw_bytes)
             if frozen_disk_path.is_file():
                 digest = sha256_bytes(frozen_disk_path.read_bytes())
+                if digest != response_sha:
+                    raise FreezeGateViolationError(
+                        f"Existing frozen file '{frozen_rel}' SHA-256 ({digest}) conflicts with new Phase 2 response ({response_sha})."
+                    )
             else:
-                raw_bytes = res.output_text.encode("utf-8")
                 atomic_write_bytes(self.workspace.workspace_root / agent_rel, raw_bytes)
                 digest = atomic_write_bytes(frozen_disk_path, raw_bytes)
             artifacts.extend([agent_rel, frozen_rel])
@@ -1622,6 +2429,19 @@ class PhaseController:
 
         frozen_count = sum(1 for v in proposals_map.values() if v.get("status") == "FROZEN")
         fp_state["proposals"] = proposals_map
+
+        # C-P1-23: If budget exhaustion prevented remaining available providers from executing Cycle 1,
+        # pause for Decision D BEFORE sealing FREEZE_MANIFEST.json unless PI already held budget!
+        if budget_exhausted_seen and not self._is_decision_d_held_by_pi(state.get("project_id")):
+            self._raise_decision_d_budget(state, PhaseId.PHASE_2_INDEPENDENT_DISCOVERY.value)
+            self.state_store.save(state)
+            return self._outcome(
+                PhaseId.PHASE_2_INDEPENDENT_DISCOVERY,
+                EXIT_WAITING_FOR_PI,
+                state,
+                artifacts,
+                "Exploration budget exhausted during Cycle 1 proposal freeze; raised Decision D for PI before sealing manifest.",
+            )
 
         if frozen_count == 0:
             if budget_exhausted_seen:
@@ -1687,9 +2507,53 @@ class PhaseController:
         limits: BudgetLimits,
         *,
         delivery_tier: str = ConsentTier.BRIEF_AND_AGGREGATES.value,
+        cfg: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Run Addendum Cycle k for agents previously ABSENT in Cycle 1 without re-opening Cycle 1 (D27/INV-05)."""
+        """Run Addendum Cycle k for agents previously ABSENT in Cycle 1 without re-opening Cycle 1 (D27/INV-05, C-P1-02, C-P2-03)."""
         fp_state = state["frozen_proposals"]
+        c1_manifest_rel = fp_state.get("manifest_relpath")
+        archived_tier = delivery_tier
+        if c1_manifest_rel:
+            c1_mpath = self.workspace.workspace_root / str(c1_manifest_rel)
+            if c1_mpath.is_file():
+                try:
+                    c1_manifest = json.loads(c1_mpath.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise FreezeGateViolationError(f"Unreadable Cycle 1 FREEZE_MANIFEST.json: {exc}") from exc
+                expected_c1_pkt_sha = str(c1_manifest.get("packet_sha256") or "")
+                c1_pkt_archive = self.workspace.workspace_root / "_internal" / "phase2_cycle1_packet.md"
+                c1_pkt_meta = self.workspace.workspace_root / "_internal" / "phase2_cycle1_packet.meta.json"
+                if c1_pkt_archive.is_file():
+                    archived_txt = c1_pkt_archive.read_text(encoding="utf-8")
+                    archived_sha = sha256_text(archived_txt)
+                    if expected_c1_pkt_sha and archived_sha != expected_c1_pkt_sha:
+                        raise FreezeGateViolationError(
+                            "Archived Cycle 1 blind packet SHA-256 does not match sealed FREEZE_MANIFEST.json."
+                        )
+                    # C-P1-02: Default conservatively to BRIEF_AND_AGGREGATES unless metadata or structure-only SHA-256 proves BRIEF_ONLY!
+                    archived_tier = ConsentTier.BRIEF_AND_AGGREGATES.value
+                    meta_tier_found = False
+                    if c1_pkt_meta.is_file():
+                        try:
+                            m_obj = json.loads(c1_pkt_meta.read_text(encoding="utf-8"))
+                            if isinstance(m_obj, dict) and str(m_obj.get("delivery_tier") or "") in CONSENT_TIER_RANK:
+                                archived_tier = str(m_obj["delivery_tier"])
+                                meta_tier_found = True
+                        except (OSError, json.JSONDecodeError):
+                            meta_tier_found = False
+                    if not meta_tier_found:
+                        no_agg_path = self.workspace.workspace_root / "_internal" / "facts_only_brief_no_aggregates.md"
+                        if no_agg_path.is_file():
+                            no_agg_pkt, _ = self._build_phase2_packet(no_agg_path.read_text(encoding="utf-8"), state)
+                            if sha256_text(no_agg_pkt) == archived_sha:
+                                archived_tier = ConsentTier.BRIEF_ONLY.value
+                    packet_text = archived_txt
+                    packet_sha = archived_sha
+                elif expected_c1_pkt_sha and packet_sha != expected_c1_pkt_sha:
+                    raise FreezeGateViolationError(
+                        "Cannot execute Addendum Cycle: current blind packet differs from sealed Cycle 1 packet_sha256."
+                    )
+
         c1_props = fp_state.get("proposals") or {}
         addenda: list[dict[str, Any]] = list(fp_state.get("addendum_cycles") or [])
         cycle_k = len(addenda) + 2
@@ -1700,10 +2564,48 @@ class PhaseController:
             c1_rec = c1_props.get(provider) or {}
             if c1_rec.get("status") == "FROZEN":
                 continue
+            if any(provider in (ac.get("proposals") or {}) for ac in addenda if isinstance(ac, dict)):
+                continue
             if probed.get(provider, {}).get("availability") != Availability.AVAILABLE.value:
                 continue
+            prov_tier = self._provider_consent_tier(provider, cfg)
+            if CONSENT_TIER_RANK.get(prov_tier, 0) < CONSENT_TIER_RANK.get(archived_tier, 0):
+                raise FreezeGateViolationError(
+                    f"Addendum provider '{provider}' consent tier '{prov_tier}' cannot cover archived Cycle 1 packet tier '{archived_tier}' (C-P1-02)."
+                )
 
             task_id = f"P2_ADDENDUM_C{cycle_k}_{provider.upper()}"
+            if task_id not in self.scheduler.nodes:
+                self.scheduler.add_node(
+                    DAGNode(
+                        task_id=task_id,
+                        phase=PhaseId.PHASE_2_INDEPENDENT_DISCOVERY.value,
+                        task_type="INDEPENDENT_PROPOSAL_ADDENDUM",
+                        assigned_agent=provider,
+                        role="INDEPENDENT_DISCOVERER_ADDENDUM",
+                    )
+                )
+            can_run, budget_reason = self.scheduler.can_dispatch_task(
+                self.scheduler.get_node(task_id),
+                state["resource_usage"],
+                limits,
+            )
+            if not can_run:
+                self.scheduler.mark_completed(task_id, absent_recorded=True, state=state)
+                if budget_reason == "BUDGET_EXHAUSTED_DECISION_D" and not self._is_decision_d_held_by_pi(
+                    state.get("project_id")
+                ):
+                    self._raise_decision_d_budget(state, PhaseId.PHASE_2_INDEPENDENT_DISCOVERY.value)
+                    self.state_store.save(state)
+                    return self._outcome(
+                        PhaseId.PHASE_2_INDEPENDENT_DISCOVERY,
+                        EXIT_WAITING_FOR_PI,
+                        state,
+                        artifacts,
+                        f"Budget exhausted before addendum {task_id}; raised Decision D.",
+                    )
+                continue
+
             staging = self.workspace.create_external_staging_dir(prefix=f"eco_task_p2add_{provider}_")
             try:
                 task = AgentTask(
@@ -1715,14 +2617,15 @@ class PhaseController:
                     packet_sha256=packet_sha,
                     staging_dir=staging,
                     timeout_s=limits.agent_timeout_s,
-                    metadata={"required_consent_tier": delivery_tier},
+                    metadata={"required_consent_tier": archived_tier},
                 )
-                res = self.registry.run_task(provider, task)
-                self._record_agent_session(state, task, res)
+                self.scheduler.mark_running(task_id, state=state)
+                res = self._dispatch_agent_task(provider, task, state=state, limits=limits)
             finally:
                 self.workspace.cleanup_staging_dir(staging)
 
             if res.status == TaskStatus.AWAITING_HOST.value:
+                self.scheduler.mark_awaiting_host(task_id, state=state)
                 self.state_store.save(state)
                 return self._outcome(
                     PhaseId.PHASE_2_INDEPENDENT_DISCOVERY,
@@ -1732,15 +2635,25 @@ class PhaseController:
                     f"Awaiting host submission for addendum task {task_id}.",
                 )
             if not res.succeeded or res.output_text is None:
+                self.scheduler.mark_completed(task_id, absent_recorded=True, state=state)
+                continue
+
+            try:
+                self._parse_single_proposal_text(provider, cycle_k, res.output_text)
+            except ConservationError as parse_exc:
+                self.scheduler.mark_failed(task_id, f"INVALID_ADDENDUM_PROPOSAL: {parse_exc}", state=state)
                 continue
 
             canary_clean = not self._detect_canary_leak(res.output_text, canary_token)
+            add_exposure = base_exposure
+            if res.transport == "host_bridge" and state.get("memory_sync", {}).get("startup_pi_matches"):
+                add_exposure = ExposureStatus.PARTIAL.value
             indep = IndependenceRecord.compute(
                 agent=provider,
                 family=res.family,
                 reported_model=res.reported_model,
                 context_kind=res.context_kind,
-                exposure=base_exposure,
+                exposure=add_exposure,
                 file_reach=res.file_reach,
                 freeze_order=idx,
                 cycle_id=cycle_k,
@@ -1751,6 +2664,7 @@ class PhaseController:
                 self.workspace.workspace_root / frozen_rel,
                 res.output_text.encode("utf-8"),
             )
+            self.scheduler.mark_completed(task_id, output_relpaths=[frozen_rel], state=state)
             artifacts.append(frozen_rel)
             addendum_entries[provider] = {
                 "status": "LATE_FROZEN",
@@ -1837,8 +2751,50 @@ class PhaseController:
         manifest_path = self.workspace.workspace_root / str(fp["manifest_relpath"])
         if not manifest_path.is_file():
             raise FreezeGateViolationError("FREEZE_MANIFEST.json is missing on disk.")
+        try:
+            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise FreezeGateViolationError(f"FREEZE_MANIFEST.json is corrupted: {exc}") from exc
+        if not isinstance(manifest_data, dict) or manifest_data.get("closed") is not True:
+            raise FreezeGateViolationError("FREEZE_MANIFEST.json is not marked closed=true.")
+        manifest_props = manifest_data.get("proposals")
+        if not isinstance(manifest_props, dict) or not manifest_props:
+            raise FreezeGateViolationError("FREEZE_MANIFEST.json missing or empty proposals mapping (C-P1-01).")
+        if int(manifest_data.get("cycle_id", 1) or 1) != 1:
+            raise FreezeGateViolationError("FREEZE_MANIFEST.json cycle_id must equal 1 (C-P1-01).")
+        c1_pkt_sha = str(manifest_data.get("packet_sha256") or "")
 
-        for agent, rec in (fp.get("proposals") or {}).items():
+        state_props = fp.get("proposals") or {}
+        c1_state_props = {
+            ag_k: s_v
+            for ag_k, s_v in state_props.items()
+            if isinstance(s_v, dict)
+            and int(s_v.get("cycle_id", 1) or 1) == 1
+            and str(s_v.get("status", "")).upper() != "LATE_FROZEN"
+        }
+        if set(manifest_props.keys()) != set(c1_state_props.keys()):
+            raise FreezeGateViolationError(
+                f"Bidirectional proposal set mismatch between state ({sorted(c1_state_props)}) and FREEZE_MANIFEST.json ({sorted(manifest_props)}) (C-P1-01)."
+            )
+        for agent, m_rec in manifest_props.items():
+            s_rec = c1_state_props.get(agent)
+            if not isinstance(m_rec, dict) or not isinstance(s_rec, dict):
+                raise FreezeGateViolationError(f"State frozen_proposals out of sync with FREEZE_MANIFEST.json for '{agent}'.")
+            if (
+                m_rec.get("status") != s_rec.get("status")
+                or m_rec.get("sha256") != s_rec.get("sha256")
+                or m_rec.get("frozen_relpath") != s_rec.get("frozen_relpath")
+                or m_rec.get("packet_sha256") != s_rec.get("packet_sha256")
+            ):
+                raise FreezeGateViolationError(
+                    f"Proposal status/hash/path/packet mismatch between state and FREEZE_MANIFEST.json for '{agent}' (C-P1-01)."
+                )
+            if c1_pkt_sha and m_rec.get("packet_sha256") and str(m_rec["packet_sha256"]) != c1_pkt_sha:
+                raise FreezeGateViolationError(
+                    f"Proposal '{agent}' packet_sha256 disagrees with sealed Cycle 1 packet_sha256 (C-P1-01)."
+                )
+
+        for agent, rec in state_props.items():
             if isinstance(rec, dict) and rec.get("status") == "FROZEN":
                 rel = rec.get("frozen_relpath")
                 expected_sha = rec.get("sha256")
@@ -1851,6 +2807,55 @@ class PhaseController:
                         f"Frozen proposal SHA-256 mismatch for '{agent}': expected {expected_sha}, got {actual_sha}."
                     )
 
+        # C-P1-02: Require manifest_relpath and full bidirectional reconciliation on every Addendum Cycle!
+        for add_cyc in fp.get("addendum_cycles") or []:
+            if not isinstance(add_cyc, dict):
+                raise FreezeGateViolationError("Malformed entry in frozen_proposals.addendum_cycles.")
+            add_mrel = str(add_cyc.get("manifest_relpath") or "").strip()
+            if not add_mrel:
+                raise FreezeGateViolationError("Addendum cycle entry missing mandatory manifest_relpath (C-P1-02).")
+            add_mpath = self.workspace.workspace_root / add_mrel
+            if not add_mpath.is_file():
+                raise FreezeGateViolationError(f"Addendum manifest missing on disk: {add_mrel}")
+            try:
+                add_mdata = json.loads(add_mpath.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise FreezeGateViolationError(f"Addendum manifest corrupted ({add_mrel}): {exc}") from exc
+            if not isinstance(add_mdata, dict) or not isinstance(add_mdata.get("proposals"), dict) or not add_mdata["proposals"]:
+                raise FreezeGateViolationError(f"Addendum manifest '{add_mrel}' lacks proposals mapping (C-P1-02).")
+            if int(add_mdata.get("cycle_id", 0) or 0) != int(add_cyc.get("cycle_id", -1) or -1):
+                raise FreezeGateViolationError(f"Addendum manifest '{add_mrel}' cycle_id disagrees with state (C-P1-02).")
+            if c1_pkt_sha and str(add_mdata.get("packet_sha256") or "") != c1_pkt_sha:
+                raise FreezeGateViolationError(
+                    f"Addendum manifest '{add_mrel}' packet_sha256 disagrees with Cycle 1 packet_sha256 (C-P1-02)."
+                )
+            st_add_props = add_cyc.get("proposals") if isinstance(add_cyc.get("proposals"), dict) else {}
+            m_add_props = add_mdata["proposals"]
+            if set(st_add_props.keys()) != set(m_add_props.keys()):
+                raise FreezeGateViolationError(f"Addendum proposal set mismatch on '{add_mrel}' (C-P1-02).")
+            for agent, rec in st_add_props.items():
+                m_add_rec = m_add_props.get(agent)
+                if not isinstance(rec, dict) or not isinstance(m_add_rec, dict):
+                    raise FreezeGateViolationError(f"Malformed addendum proposal record for '{agent}'.")
+                if (
+                    rec.get("status") != m_add_rec.get("status")
+                    or rec.get("sha256") != m_add_rec.get("sha256")
+                    or rec.get("frozen_relpath") != m_add_rec.get("frozen_relpath")
+                    or rec.get("packet_sha256") != m_add_rec.get("packet_sha256")
+                ):
+                    raise FreezeGateViolationError(f"Addendum proposal metadata mismatch for '{agent}' (C-P1-02).")
+                if rec.get("status") in {"LATE_FROZEN", "FROZEN"}:
+                    rel = rec.get("frozen_relpath")
+                    expected_sha = rec.get("sha256")
+                    fpath = self.workspace.workspace_root / str(rel)
+                    if not rel or not fpath.is_file():
+                        raise FreezeGateViolationError(f"Addendum frozen proposal missing for '{agent}'.")
+                    actual_sha = sha256_bytes(fpath.read_bytes())
+                    if actual_sha != expected_sha:
+                        raise FreezeGateViolationError(
+                            f"Addendum proposal SHA-256 mismatch for '{agent}': expected {expected_sha}, got {actual_sha}."
+                        )
+
         if sg is not None and hasattr(sg, "verify_freeze_gate"):
             sg.verify_freeze_gate(fp, state.get("available_agents"), raise_on_error=True)
 
@@ -1859,6 +2864,7 @@ class PhaseController:
     # =========================================================================
 
     def _raise_decision_d_budget(self, state: dict[str, Any], phase_name: str) -> None:
+        self.scheduler.sync_to_state(state)
         if any(
             isinstance(d, dict)
             and d.get("category") == DecisionCategory.DECISION_D.value
@@ -1867,6 +2873,11 @@ class PhaseController:
         ):
             state["project_status"] = ProjectStatus.WAITING_FOR_PI.value
             return
+        unrun_roots = [
+            tid
+            for tid, n in self.scheduler.nodes.items()
+            if n.status in {TaskStatus.PENDING.value, TaskStatus.READY.value}
+        ]
         gov = self._get_pi_governance()
         gov.raise_decision(
             state,
@@ -1886,20 +2897,25 @@ class PhaseController:
                 },
             ],
             question_ids=[],
+            blocked_root_tasks=unrun_roots or None,
             scheduler=self.scheduler,
         )
         state["project_status"] = ProjectStatus.WAITING_FOR_PI.value
 
-    def _is_decision_d_held_by_pi(self) -> bool:
-        for dec in self.ledgers.read_all("decisions"):
+    def _is_decision_d_held_by_pi(self, project_id: str | None = None) -> bool:
+        # P2-7 & Claude R5 P2: Inspect latest project-scoped settled Decision D so v01 holds never bleed into v02
+        cur_pid = str(project_id or "").strip()
+        for dec in reversed(self.ledgers.read_all("decisions")):
+            dec_pid = str(dec.get("project_id") or "").strip()
+            if cur_pid and dec_pid and dec_pid != cur_pid:
+                continue
             if (
                 str(dec.get("category", "")) == DecisionCategory.DECISION_D.value
                 and str(dec.get("status", "")).upper() in {"SETTLED", "RESOLVED", "RECORDED"}
             ):
                 opt = str(dec.get("chosen_option") or "").lower()
                 disp = str(dec.get("disposition") or "").upper()
-                if "hold" in opt or disp == "REJECTED":
-                    return True
+                return bool("hold" in opt or disp == "REJECTED")
         return False
 
     def run_phase_3(
@@ -1937,9 +2953,28 @@ class PhaseController:
             atomic_write_json(rel_cache_path, released)
             state.setdefault("memory_sync", {})["released_post_freeze"] = True
 
-        default_mem_unit = str(state.get("reserved_validation_data", {}).get("unit_column") or "").strip()
         for m_item in released:
-            w_key = f"held_wedge_{m_item['memory_record_id'].lower()}"
+            m_rec_id = str(m_item.get("memory_record_id") or "")
+            m_est = str(m_item.get("estimand") or "").strip()
+            m_unit = str(m_item.get("independent_unit") or "").strip()
+            m_wedge = str(m_item.get("prediction_wedge") or m_item.get("discriminating_prediction") or "").strip()
+            m_mech = str(m_item.get("mechanism") or "").strip()
+            raw_m_mat = str(m_item.get("maturity") or "").strip().upper()
+            m_mat = (
+                MaturityTier.QUESTION.value
+                if (raw_m_mat == MaturityTier.QUESTION.value and m_est and m_unit and m_wedge)
+                else MaturityTier.SPARK.value
+            )
+            m_ident = (
+                _normalize_identifiability(m_item.get("identifiability"))
+                if m_item.get("identifiability")
+                else "UNKNOWN"
+            )
+            m_hyps: list[str] = []
+            m_comp_exps: list[dict[str, str]] = []
+            if m_mech:
+                m_comp_exps.append({"id": "H1", "statement": m_mech, "relation": "competing"})
+                m_hyps = ["H0: structural or sampling baseline", f"H1: {m_mech}"]
             parsed_ideas.append(
                 {
                     "source_id": str(m_item["source_id"]),
@@ -1948,31 +2983,31 @@ class PhaseController:
                     "cycle_id": 1,
                     "disposition": "MAPPED",
                     "split_from": None,
-                    "title": f"Held Memory Question ({m_item['memory_record_id']})",
+                    "title": str(m_item.get("title") or f"Held Memory Spark ({m_rec_id})"),
                     "question_text": str(m_item.get("statement") or "Held memory question."),
-                    "maturity": MaturityTier.QUESTION.value if default_mem_unit else MaturityTier.SPARK.value,
+                    "maturity": m_mat,
                     "origin": QuestionOrigin.POST_DATA.value,
-                    "independent_unit": default_mem_unit,
-                    "estimand": f"memory_estimand_{m_item['memory_record_id'].lower()}",
-                    "mechanism": "Historical held mechanism candidate",
-                    "null_hypothesis_h0": "H0: structural or sampling baseline",
-                    "competing_explanations": [{"id": "H1", "statement": "Historical held mechanism candidate", "relation": "competing"}],
-                    "competing_hypotheses": ["H0: structural or sampling baseline", "H1: focal mechanism"],
-                    "prediction_wedge": w_key,
-                    "discriminating_prediction": w_key,
-                    "identifiability": "CONDITIONAL",
-                    "null_value_mde": "",
+                    "independent_unit": m_unit,
+                    "estimand": m_est,
+                    "mechanism": m_mech,
+                    "null_hypothesis_h0": str(m_item.get("null_hypothesis_h0") or ""),
+                    "competing_explanations": m_comp_exps,
+                    "competing_hypotheses": m_hyps,
+                    "prediction_wedge": m_wedge,
+                    "discriminating_prediction": m_wedge,
+                    "identifiability": m_ident,
+                    "null_value_mde": str(m_item.get("null_value_mde") or ""),
                     "strongest_reason_not_to_pursue": f"Missing/uncertain requirements: {m_item.get('missing_requirements')}",
                     "high_risk": False,
                     "confidentiality": str(m_item.get("confidentiality") or "PROJECT_ONLY"),
-                    "memory_record_id": str(m_item.get("memory_record_id") or ""),
+                    "memory_record_id": m_rec_id,
                 }
             )
 
         questions, active_hyps, prov_entries = self._merge_and_conserve_candidates(parsed_ideas)
 
-        # A-P0-7 & B7: Validate conservation BEFORE appending to permanent provenance.jsonl under a transaction consolidation_id!
-        self._enforce_conservation_check(parsed_ideas, questions, prov_entries)
+        # A-P0-7, B7 & C-P1-07: Validate conservation against sealed frozen proposal count BEFORE appending to permanent provenance.jsonl!
+        self._enforce_conservation_check(parsed_ideas, questions, prov_entries, state=state)
 
         consol_id = f"cons_{uuid.uuid4().hex[:10]}"
         for p_ent in prov_entries:
@@ -1987,13 +3022,48 @@ class PhaseController:
                 raw_title=p_ent.get("raw_title", ""),
                 consolidation_id=consol_id,
             )
-        state.setdefault("execution_disclosure", {})["active_consolidation_id"] = consol_id
+        expected_srcs_now = [str(item["source_id"]) for item in parsed_ideas]
+        # B-P1-13: Persist immutable consolidation inventory record in journal.jsonl bound to consolidation_id
+        self.ledgers.append_journal(
+            "CONSOLIDATION_INVENTORY",
+            {
+                "project_id": state.get("project_id"),
+                "consolidation_id": consol_id,
+                "expected_source_idea_ids": expected_srcs_now,
+            },
+            state_revision=int(state.get("execution_disclosure", {}).get("state_revision", 0)),
+        )
+        exec_disc = state.setdefault("execution_disclosure", {})
+        exec_disc["active_consolidation_id"] = consol_id
+        exec_disc["expected_source_idea_ids"] = expected_srcs_now
+        keep_sources = [
+            str(item["source_id"])
+            for item in parsed_ideas
+            if item.get("disposition") == "NO_NEW_QUESTION_KEEP"
+        ]
+        # D40 & C-P1-10: Evaluate existing-study KEEP recommendation independently of whether new candidates also exist!
+        if keep_sources:
+            exec_disc["existing_study_evaluated_first"] = True
+            exec_disc["existing_study_keep_sources"] = keep_sources
+            exec_disc["existing_study_verdict"] = ExistingStudyVerdict.KEEP.value
 
         limits = BudgetLimits.from_dict(state["resource_usage"]["limits"])
         self._apply_fair_shortlist(questions, prov_entries, limits.max_questions_discussed)
 
+        prev_questions_before_replace = [q for q in state.get("candidate_questions", []) if isinstance(q, dict)]
+        prev_hyps_before_replace = [h for h in state.get("active_hypotheses", []) if isinstance(h, dict)]
         state["candidate_questions"] = questions
         state["active_hypotheses"] = active_hyps
+
+        # Claude R5-2, R6-2 & Codex NEW-P0-01 / C-P1-20: Reconcile durable estimand revisions and rehydrate
+        # renumbered estimand versions & explicitly adopted v2+ hypotheses WITHOUT stamping v1 frozen hypotheses as v2!
+        self.state_store._reconcile_estimand_and_budget_from_ledgers(state)
+        self._rehydrate_durable_question_history(
+            state,
+            questions,
+            prev_questions=prev_questions_before_replace,
+            prev_hypotheses=prev_hyps_before_replace,
+        )
 
         csv_rows = [
             {
@@ -2043,7 +3113,7 @@ class PhaseController:
             )
         atomic_write_bytes(
             self.workspace.workspace_root / "04_SCIENTIFIC_DISCUSSION" / "CANDIDATE_QUESTIONS.md",
-            ("\n".join(md_lines) + "\n").encode("utf-8"),
+            _scrub_utf8_surrogates("\n".join(md_lines) + "\n").encode("utf-8"),
         )
         artifacts.append("04_SCIENTIFIC_DISCUSSION/CANDIDATE_QUESTIONS.md")
 
@@ -2059,9 +3129,13 @@ class PhaseController:
             f"Conserved {len(parsed_ideas)} source idea record(s) into {len(questions)} candidate question(s).",
         )
 
-    def _settled_pre_data_attestations(self) -> set[str]:
+    def _settled_pre_data_attestations(self, project_id: str | None = None) -> set[str]:
+        cur_pid = str(project_id or "").strip()
         attested: set[str] = set()
         for dec in self.ledgers.read_all("decisions"):
+            dec_pid = str(dec.get("project_id") or "").strip()
+            if cur_pid and dec_pid and dec_pid != cur_pid:
+                continue
             if str(dec.get("status", "")).upper() in {"SETTLED", "RESOLVED", "RECORDED"} and dec.get("pi_attested_pre_data") is True:
                 for sid in dec.get("source_idea_ids") or dec.get("question_ids") or []:
                     if sid:
@@ -2080,11 +3154,11 @@ class PhaseController:
                 if isinstance(rec, dict) and rec.get("frozen_relpath"):
                     sources.append((agent, cid, self.workspace.workspace_root / str(rec["frozen_relpath"])))
 
-        attested_pre = self._settled_pre_data_attestations()
+        attested_pre = self._settled_pre_data_attestations(state.get("project_id"))
         all_parsed: list[dict[str, Any]] = []
         for agent, cycle_id, fpath in sources:
             if not fpath.is_file():
-                continue
+                raise FreezeGateViolationError(f"Frozen proposal file missing during Phase 3 consolidation: {fpath}")
             raw = fpath.read_text(encoding="utf-8")
             all_parsed.extend(
                 self._parse_single_proposal_text(agent, cycle_id, raw, attested_pre_data_ids=attested_pre)
@@ -2117,11 +3191,15 @@ class PhaseController:
                 abs_start = tail_offset + brace_match.start()
                 try:
                     obj_m, rel_end = decoder.raw_decode(text[abs_start:])
+                    if _contains_unpaired_surrogate(obj_m):
+                        raise ConservationError(
+                            f"Proposal from '{agent}' (cycle {cycle_id}) contains unpaired UTF-16 surrogates (R5-NEW-P0-01)."
+                        )
                     canon_s = json.dumps(obj_m, sort_keys=True, ensure_ascii=False)
                     seen_canonical_json.add(canon_s)
                     json_objects.append(obj_m)
                     decoded_spans.append((abs_start, abs_start + rel_end))
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError, ValueError):
                     pass
 
         for fmatch in re.finditer(r"```[A-Za-z0-9_-]*\s*(.*?)\s*```", text, re.DOTALL):
@@ -2133,11 +3211,15 @@ class PhaseController:
                 continue
             try:
                 obj_f, _ = decoder.raw_decode(snippet)
+                if _contains_unpaired_surrogate(obj_f):
+                    raise ConservationError(
+                        f"Proposal from '{agent}' (cycle {cycle_id}) contains unpaired UTF-16 surrogates (R5-NEW-P0-01)."
+                    )
                 canon_f = json.dumps(obj_f, sort_keys=True, ensure_ascii=False)
                 if canon_f not in seen_canonical_json:
                     seen_canonical_json.add(canon_f)
                     json_objects.append(obj_f)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError, ValueError):
                 continue
 
         if not json_objects:
@@ -2145,14 +3227,19 @@ class PhaseController:
             if stripped_all.startswith(("{", "[")):
                 try:
                     obj_b, _ = decoder.raw_decode(stripped_all)
+                    if _contains_unpaired_surrogate(obj_b):
+                        raise ConservationError(
+                            f"Proposal from '{agent}' (cycle {cycle_id}) contains unpaired UTF-16 surrogates (R5-NEW-P0-01)."
+                        )
                     json_objects.append(obj_b)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError, ValueError):
                     pass
 
         collected_json_cands: list[dict[str, Any]] = []
         seen_sids: set[str] = set()
         explicit_json_keep: str | None = None
         declared_expected_count = 0
+        saw_malformed_json_cand = False
 
         for jobj in json_objects:
             if isinstance(jobj, dict) and jobj.get("no_new_question_keep") is True and not jobj.get("candidates"):
@@ -2164,11 +3251,24 @@ class PhaseController:
             if isinstance(cand_list, list):
                 for idx, item in enumerate(cand_list, start=1):
                     if not isinstance(item, dict):
+                        saw_malformed_json_cand = True
                         continue
                     t_raw = str(item.get("title") or "").strip()
                     q_raw = str(item.get("question") or item.get("question_text") or "").strip()
                     e_raw = str(item.get("estimand") or "").strip()
-                    if not t_raw and not q_raw and not e_raw:
+                    has_substantive_proposal_field = bool(
+                        q_raw
+                        or e_raw
+                        or str(item.get("independent_unit") or "").strip()
+                        or str(item.get("mechanism") or "").strip()
+                        or str(item.get("prediction_wedge") or item.get("discriminating_prediction") or "").strip()
+                        or str(item.get("strongest_reason_not_to_pursue") or "").strip()
+                        or str(item.get("null_hypothesis_h0") or "").strip()
+                        or item.get("competing_hypotheses")
+                        or item.get("competing_explanations")
+                    )
+                    if (not t_raw and not q_raw and not e_raw) or not has_substantive_proposal_field:
+                        saw_malformed_json_cand = True
                         continue
                     loc_id = str(
                         item.get("source_idea_id")
@@ -2186,26 +3286,6 @@ class PhaseController:
                         _normalize_parsed_idea_dict(sid, agent, cycle_id, item, attested_pre_data_ids=attested_ids)
                     )
 
-        if collected_json_cands:
-            if declared_expected_count > len(collected_json_cands):
-                for c_rec in collected_json_cands:
-                    c_rec["parse_warning"] = (
-                        f"PARSE_INCOMPLETE({len(collected_json_cands)}/{declared_expected_count})"
-                    )
-            return collected_json_cands
-        if explicit_json_keep is not None:
-            return [
-                {
-                    "source_id": f"{prefix}00_KEEP",
-                    "source_idea_id": f"{prefix}00_KEEP",
-                    "agent": agent,
-                    "cycle_id": cycle_id,
-                    "disposition": "NO_NEW_QUESTION_KEEP",
-                    "split_from": None,
-                    "title": explicit_json_keep,
-                }
-            ]
-
         # 2. Parse Markdown candidate headings (including ### C1: ... only when followed by structured KV fields!)
         heading_re = re.compile(
             r"^#{2,4}\s*\*{0,2}\s*(?:"
@@ -2219,24 +3299,33 @@ class PhaseController:
         raw_matches = list(heading_re.finditer(text))
         valid_md_blocks: list[tuple[re.Match[str], str, dict[str, Any]]] = []
         for idx, m in enumerate(raw_matches):
+            if any(d_s <= m.start() < d_e for d_s, d_e in decoded_spans):
+                continue
             start = m.end()
             end = raw_matches[idx + 1].start() if (idx + 1) < len(raw_matches) else len(text)
+            overlapping_starts = [d_s for d_s, d_e in decoded_spans if start < d_s < end and d_e > start]
+            if overlapping_starts:
+                cat_marker = text.rfind("CANDIDATE_BLOCKS_JSON", start, min(overlapping_starts))
+                end = cat_marker if cat_marker >= start else min(overlapping_starts)
             body = text[start:end].strip()
+            body = re.sub(r"```[A-Za-z0-9_-]*\s*$", "", body).strip()
             fields = _extract_markdown_kv_fields(body)
             # Short unpadded C1/Q1 (group 4) requires >=1 structured KV field so '### C4: grass' prose never false-matches!
             if m.group(4) and not fields:
                 continue
             valid_md_blocks.append((m, body, fields))
 
+        md_ideas: list[dict[str, Any]] = []
         if valid_md_blocks:
-            md_ideas: list[dict[str, Any]] = []
             for idx, (m, body, fields) in enumerate(valid_md_blocks, start=1):
                 raw_tag = (m.group(1) or m.group(2) or m.group(3) or m.group(4) or f"C{idx:02d}").strip().upper()
                 raw_tag = re.sub(r"[\s\-]+", "_", raw_tag.lstrip("#"))
                 if raw_tag.isdigit():
                     raw_tag = f"C{int(raw_tag):02d}"
                 heading_title = (m.group(5) or "").strip().strip("*").strip()
-                if heading_title.startswith("<") and heading_title.endswith(">"):
+                if (heading_title.startswith("<") and heading_title.endswith(">")) or (
+                    heading_title.startswith("[") and heading_title.endswith("]")
+                ):
                     heading_title = ""
                 if heading_title:
                     fields.setdefault("title", heading_title)
@@ -2245,9 +3334,6 @@ class PhaseController:
                 if not fields.get("title") and not fields.get("question_text") and not fields.get("estimand"):
                     continue
                 sid = f"{agent}:{raw_tag}" if cycle_id == 1 else f"{agent}\x40c{cycle_id}:{raw_tag}"
-                if sid in seen_sids:
-                    sid = f"{sid}_{idx}"
-                seen_sids.add(sid)
                 md_ideas.append(
                     _normalize_parsed_idea_dict(
                         sid,
@@ -2258,12 +3344,94 @@ class PhaseController:
                         attested_pre_data_ids=attested_ids,
                     )
                 )
-            if md_ideas:
-                return md_ideas
 
-        # 3. Accept standalone exact KEEP declaration line ONLY (never matching '"...KEEP" was considered but rejected')
+        # C-P1-06: Fail closed on unresolved candidate_count deficits, malformed candidate entries, or conflicting JSON/Markdown specs!
+        if saw_malformed_json_cand:
+            raise ConservationError(
+                f"Proposal from '{agent}' (cycle {cycle_id}) contains an empty or malformed candidate block (C-P1-06)."
+            )
+        if collected_json_cands:
+            json_by_sid = {c["source_id"]: c for c in collected_json_cands}
+            seen_keys = {
+                (
+                    _norm_compare_key(c.get("independent_unit", "")),
+                    _norm_compare_key(c.get("estimand", "")),
+                    _norm_compare_key(c.get("prediction_wedge", "")),
+                    _norm_compare_key(c.get("title", "")),
+                )
+                for c in collected_json_cands
+            }
+            for md_c in md_ideas:
+                md_sid = md_c["source_id"]
+                md_key = (
+                    _norm_compare_key(md_c.get("independent_unit", "")),
+                    _norm_compare_key(md_c.get("estimand", "")),
+                    _norm_compare_key(md_c.get("prediction_wedge", "")),
+                    _norm_compare_key(md_c.get("title", "")),
+                )
+                if md_sid in json_by_sid:
+                    jc = json_by_sid[md_sid]
+                    for spec_f in ("independent_unit", "estimand", "prediction_wedge"):
+                        jv = _norm_compare_key(jc.get(spec_f, ""))
+                        mv = _norm_compare_key(md_c.get(spec_f, ""))
+                        if jv and mv and jv != mv:
+                            raise ConservationError(
+                                f"Conflicting JSON vs Markdown '{spec_f}' on '{md_sid}' in proposal from '{agent}' (C-P1-06)."
+                            )
+                elif md_key not in seen_keys:
+                    seen_sids.add(md_sid)
+                    seen_keys.add(md_key)
+                    collected_json_cands.append(md_c)
+            if declared_expected_count > 0 and len(collected_json_cands) != declared_expected_count:
+                raise ConservationError(
+                    f"Proposal from '{agent}' (cycle {cycle_id}) declared candidate_count={declared_expected_count} "
+                    f"but yielded {len(collected_json_cands)} candidate(s) (C-P1-06)."
+                )
+            return collected_json_cands
+
+        if declared_expected_count > 0 and not md_ideas:
+            raise ConservationError(
+                f"Proposal from '{agent}' (cycle {cycle_id}) declared candidate_count={declared_expected_count} with 0 parseable candidates (C-P1-06)."
+            )
+
+        if md_ideas:
+            dedup_md: list[dict[str, Any]] = []
+            for idx, md_c in enumerate(md_ideas, start=1):
+                sid = md_c["source_id"]
+                if sid in seen_sids:
+                    sid = f"{sid}_{idx}"
+                    md_c["source_id"] = sid
+                    md_c["source_idea_id"] = sid
+                seen_sids.add(sid)
+                dedup_md.append(md_c)
+            if declared_expected_count > 0 and len(dedup_md) != declared_expected_count:
+                raise ConservationError(
+                    f"Proposal from '{agent}' (cycle {cycle_id}) declared candidate_count={declared_expected_count} "
+                    f"but yielded {len(dedup_md)} Markdown candidate(s) (C-P1-06)."
+                )
+            return dedup_md
+
+        if explicit_json_keep is not None:
+            return [
+                {
+                    "source_id": f"{prefix}00_KEEP",
+                    "source_idea_id": f"{prefix}00_KEEP",
+                    "agent": agent,
+                    "cycle_id": cycle_id,
+                    "disposition": "NO_NEW_QUESTION_KEEP",
+                    "split_from": None,
+                    "title": explicit_json_keep,
+                }
+            ]
+
+        # 3. Accept standalone exact KEEP declaration line ONLY when explicit KEEP disposition is stated (C-P1-10)
         keep_line_re = re.compile(
-            r"^(?:no_new_question_keep|no\s+new\s+question\s+needed(?:\s*[\-—:]+\s*keep(?:\s+existing(?:\s+study)?\s+design)?)?\.?)$",
+            r"^(?:"
+            r"no_new_question_keep"
+            r"|no\s+(?:worthwhile\s+)?new\s+question(?:\s+needed)?"
+            r"\s*[\-—:,;]+\s*(?:keep(?:\s+existing(?:\s+study)?(?:\s+design)?)?|existing\s+(?:study\s+)?design\s+passes\s+keep)"
+            r"|existing\s+(?:study\s+)?design\s+passes\s+keep"
+            r")\.?$",
             re.IGNORECASE,
         )
         for raw_line in text.splitlines():
@@ -2281,18 +3449,10 @@ class PhaseController:
                     }
                 ]
 
-        # 4. Fallback single-proposal conservation flagged PARSE_INCOMPLETE (downgraded to SPARK)
-        first_line = next((ln.strip("# -*\t") for ln in text.splitlines() if ln.strip()), f"{agent} proposal")
-        fb_rec = _normalize_parsed_idea_dict(
-            f"{prefix}01",
-            agent,
-            cycle_id,
-            {"title": first_line[:100], "question_text": first_line[:240], "maturity": MaturityTier.SPARK.value},
-            fallback_body=text,
-            attested_pre_data_ids=attested_ids,
+        # C-P1-06 & C-P1-10: Never invent a synthetic SPARK from unstructured free prose (e.g. 'Interesting data.')!
+        raise ConservationError(
+            f"Proposal from '{agent}' (cycle {cycle_id}) contains neither structured candidate sections nor an explicit KEEP declaration (C-P1-06 / C-P1-10)."
         )
-        fb_rec["parse_warning"] = "PARSE_INCOMPLETE_FALLBACK"
-        return [fb_rec]
 
     def _estimands_compatible_for_merge(self, q_existing: dict[str, Any], idea: dict[str, Any]) -> bool:
         sg = _try_import_safeguards()
@@ -2359,6 +3519,10 @@ class PhaseController:
                     "estimand": idea["estimand"],
                     "estimand_version": 1,
                     "mechanism_summary": idea["mechanism"],
+                    "construct": idea.get("construct", ""),
+                    "mechanism_class": idea.get("mechanism_class", ""),
+                    "study_design_class": idea.get("study_design_class", ""),
+                    "estimand_generic": idea.get("estimand_generic", ""),
                     "prediction_wedge": idea["prediction_wedge"],
                     "identifiability": idea["identifiability"],
                     "identifiability_raw": idea.get("identifiability_raw", idea["identifiability"]),
@@ -2370,7 +3534,22 @@ class PhaseController:
                     "source": "MEMORY" if idea["agent"] == "memory" else "AGENT_PROPOSAL",
                     "confidentiality": idea.get("confidentiality", "PROJECT_ONLY"),
                     "memory_record_id": idea.get("memory_record_id", ""),
-                    "protected_lanes": [MaturityTier.SPARK.value] if idea["maturity"] == MaturityTier.SPARK.value else [],
+                    "protected_lanes": list(
+                        dict.fromkeys(
+                            list(idea.get("protected_lanes") or [])
+                            + ([MaturityTier.SPARK.value] if idea["maturity"] == MaturityTier.SPARK.value else [])
+                        )
+                    ),
+                    "source_assessments": [
+                        {
+                            "source_id": idea["source_id"],
+                            "agent": idea["agent"],
+                            "origin": idea["origin"],
+                            "identifiability": idea["identifiability"],
+                            "identifiability_raw": idea.get("identifiability_raw", idea["identifiability"]),
+                        }
+                    ],
+                    "identifiability_disagreement": False,
                     "audit_flag": str(idea.get("parse_warning") or ""),
                     "gates_g1_g4": {
                         "G1": GateStatus.UNKNOWN.value,
@@ -2448,6 +3627,45 @@ class PhaseController:
                     matched_q["negative_control"] = idea["negative_control"]
                 if not matched_q.get("mvt_and_negative_control") and idea.get("mvt_and_negative_control"):
                     matched_q["mvt_and_negative_control"] = idea["mvt_and_negative_control"]
+                for gen_k in ("construct", "mechanism_class", "study_design_class", "estimand_generic"):
+                    if not matched_q.get(gen_k) and idea.get(gen_k):
+                        matched_q[gen_k] = idea[gen_k]
+                # C-P1-08 & C-P1-09: Order-invariant conservative origin (POST-DATA dominates PRE-DATA),
+                # preserved protected_lanes (including CONTESTED), and preserved identifiability dissent!
+                if idea.get("origin") == QuestionOrigin.POST_DATA.value:
+                    matched_q["origin"] = QuestionOrigin.POST_DATA.value
+                if idea.get("high_risk"):
+                    matched_q["high_risk"] = True
+                for pl_tok in list(idea.get("protected_lanes") or []) + (
+                    [MaturityTier.SPARK.value] if idea.get("maturity") == MaturityTier.SPARK.value else []
+                ):
+                    if pl_tok and pl_tok not in matched_q["protected_lanes"]:
+                        matched_q["protected_lanes"].append(pl_tok)
+                if not matched_q.get("null_value_mde") and idea.get("null_value_mde"):
+                    matched_q["null_value_mde"] = idea["null_value_mde"]
+                if not matched_q.get("strongest_reason_not_to_pursue") and idea.get("strongest_reason_not_to_pursue"):
+                    matched_q["strongest_reason_not_to_pursue"] = idea["strongest_reason_not_to_pursue"]
+                matched_q.setdefault("source_assessments", []).append(
+                    {
+                        "source_id": idea["source_id"],
+                        "agent": idea["agent"],
+                        "origin": idea["origin"],
+                        "identifiability": idea["identifiability"],
+                        "identifiability_raw": idea.get("identifiability_raw", idea["identifiability"]),
+                    }
+                )
+                ident_rank = {"UNIDENTIFIABLE": 0, "UNKNOWN": 1, "CONDITIONAL": 2, "IDENTIFIABLE": 3}
+                cur_id_norm = str(matched_q.get("identifiability") or "UNKNOWN")
+                new_id_norm = str(idea.get("identifiability") or "UNKNOWN")
+                if new_id_norm != cur_id_norm:
+                    matched_q["identifiability_disagreement"] = True
+                    existing_flags = [f for f in str(matched_q.get("audit_flag") or "").split("|") if f]
+                    if "IDENTIFIABILITY_DISSENT" not in existing_flags:
+                        existing_flags.append("IDENTIFIABILITY_DISSENT")
+                    matched_q["audit_flag"] = "|".join(existing_flags)
+                if ident_rank.get(new_id_norm, 1) < ident_rank.get(cur_id_norm, 1):
+                    matched_q["identifiability"] = new_id_norm
+                    matched_q["identifiability_raw"] = idea.get("identifiability_raw", new_id_norm)
 
                 existing_mechs = {
                     _norm_compare_key(h["statement"])
@@ -2498,6 +3716,8 @@ class PhaseController:
         parsed_ideas: list[dict[str, Any]],
         questions: list[dict[str, Any]],
         prov_entries: list[dict[str, Any]],
+        *,
+        state: dict[str, Any] | None = None,
     ) -> None:
         known_qids = {q["question_id"] for q in questions}
         by_src: dict[str, dict[str, Any]] = {p["source_id"]: p for p in prov_entries}
@@ -2512,9 +3732,32 @@ class PhaseController:
             if not mapped or not all(qid in known_qids for qid in mapped):
                 raise ConservationError(f"Source idea '{sid}' lacks valid target question in candidate matrix.")
 
+        expected_frozen_agents: set[str] = set()
+        if isinstance(state, dict):
+            fp = state.get("frozen_proposals") or {}
+            for ag_k, rec_v in (fp.get("proposals") or {}).items():
+                if isinstance(rec_v, dict) and rec_v.get("status") == "FROZEN":
+                    expected_frozen_agents.add(str(ag_k))
+            for add_c in fp.get("addendum_cycles") or []:
+                if isinstance(add_c, dict):
+                    for ag_k, rec_v in (add_c.get("proposals") or {}).items():
+                        if isinstance(rec_v, dict) and rec_v.get("status") in {"LATE_FROZEN", "FROZEN"}:
+                            expected_frozen_agents.add(f"{ag_k}\x40c{int(add_c.get('cycle_id', 2))}")
+
         sg = _try_import_safeguards()
         if sg is not None and hasattr(sg, "check_idea_conservation"):
-            ideas_for_sg = [{**item, "source_idea_id": item["source_id"]} for item in parsed_ideas]
+            ideas_for_sg = [
+                {
+                    **item,
+                    "source_idea_id": item["source_id"],
+                    "agent": (
+                        f"{item['agent']}\x40c{int(item.get('cycle_id', 1))}"
+                        if int(item.get("cycle_id", 1)) > 1
+                        else item["agent"]
+                    ),
+                }
+                for item in parsed_ideas
+            ]
             prov_for_sg = [
                 {
                     **p,
@@ -2524,7 +3767,13 @@ class PhaseController:
                 }
                 for p in prov_entries
             ]
-            sg.check_idea_conservation(ideas_for_sg, questions, prov_for_sg, raise_on_error=True)
+            sg.check_idea_conservation(
+                ideas_for_sg,
+                questions,
+                prov_for_sg,
+                expected_frozen_proposals=len(expected_frozen_agents),
+                raise_on_error=True,
+            )
 
     def _apply_fair_shortlist(
         self,
@@ -2532,77 +3781,106 @@ class PhaseController:
         prov_entries: list[dict[str, Any]],
         max_slots: int,
     ) -> None:
-        """Reserve >=1 per frozen proposal + 1 informative-null + 1 contested/high-risk slot (D29)."""
+        """Reserve >=1 per frozen proposal + 1 informative-null + 1 contested/high-risk slot within max_slots (D29, C-P1-09)."""
         if not questions:
             return
         cap = max(1, int(max_slots))
-        shortlisted: list[str] = []
         q_by_id = {q["question_id"]: q for q in questions}
 
-        # 1. Per-proposal voice reservation (at least 1 eligible idea from each frozen agent proposal, A-P2-17)
+        agents_for_qid: dict[str, list[str]] = {q["question_id"]: [] for q in questions}
         proposals_seen: list[str] = []
         for p in prov_entries:
             ag = str(p.get("agent", ""))
-            if ag in {"gemini", "claude", "codex"} and ag not in proposals_seen:
-                proposals_seen.append(ag)
-        cap = max(cap, len(proposals_seen))
+            if ag in {"gemini", "claude", "codex"}:
+                if ag not in proposals_seen and (p.get("mapped_question_ids") or []):
+                    proposals_seen.append(ag)
+                for qid in p.get("mapped_question_ids") or []:
+                    if qid in agents_for_qid and ag not in agents_for_qid[qid]:
+                        agents_for_qid[qid].append(ag)
 
-        for ag in proposals_seen:
-            if len(shortlisted) >= cap:
-                break
-            ag_qids = [
-                qid
-                for p in prov_entries
-                if p.get("agent") == ag
-                for qid in (p.get("mapped_question_ids") or [])
-                if qid in q_by_id
-            ]
-            if not ag_qids:
-                continue
-            already = next((qid for qid in ag_qids if qid in shortlisted), None)
-            chosen_qid = already or ag_qids[0]
-            if chosen_qid not in shortlisted:
-                shortlisted.append(chosen_qid)
-            if "PER_PROPOSAL_VOICE" not in q_by_id[chosen_qid]["protected_lanes"]:
-                q_by_id[chosen_qid]["protected_lanes"].append("PER_PROPOSAL_VOICE")
-
-        # 2. Informative-null reservation
-        if len(shortlisted) < cap:
-            null_cand = next(
-                (
-                    q["question_id"]
-                    for q in questions
-                    if q["question_id"] not in shortlisted and str(q.get("null_value_mde", "")).strip()
-                ),
-                None,
+        sg = _try_import_safeguards()
+        if sg is not None and hasattr(sg, "build_protected_shortlist"):
+            enriched: list[dict[str, Any]] = []
+            for q in questions:
+                qid = q["question_id"]
+                enriched.append(
+                    {
+                        **q,
+                        "source_proposals": agents_for_qid.get(qid, []),
+                        "informative_null_mde": q.get("null_value_mde", ""),
+                    }
+                )
+            short_rows = sg.build_protected_shortlist(
+                enriched,
+                max_questions=cap,
             )
-            if null_cand:
-                shortlisted.append(null_cand)
-                q_by_id[null_cand]["protected_lanes"].append("INFORMATIVE_NULL")
+            short_set = {
+                str(s["question_id"])
+                for s in (short_rows if isinstance(short_rows, list) else [])
+                if isinstance(s, dict) and s.get("shortlisted") is True
+            }
+            for s in short_rows if isinstance(short_rows, list) else []:
+                if not isinstance(s, dict) or not s.get("shortlisted"):
+                    continue
+                l_qid = str(s.get("question_id") or "")
+                if l_qid not in q_by_id:
+                    continue
+                for lane_tok in s.get("shortlist_lanes") or []:
+                    if lane_tok == "PROPOSAL_SOURCE":
+                        tag = "PER_PROPOSAL_VOICE"
+                    elif lane_tok == "INFORMATIVE_NULL":
+                        tag = "INFORMATIVE_NULL"
+                    elif "CONTESTED" in str(lane_tok) or "HIGH_RISK" in str(lane_tok):
+                        tag = "HIGH_RISK_OR_SPARK"
+                    else:
+                        continue
+                    if tag not in q_by_id[l_qid]["protected_lanes"]:
+                        q_by_id[l_qid]["protected_lanes"].append(tag)
+        else:
+            shortlisted: list[str] = []
+            for ag in proposals_seen:
+                if len(shortlisted) >= cap:
+                    break
+                ag_qids = [qid for qid, ags in agents_for_qid.items() if ag in ags]
+                if not ag_qids:
+                    continue
+                chosen_qid = next((qid for qid in ag_qids if qid in shortlisted), ag_qids[0])
+                if chosen_qid not in shortlisted:
+                    shortlisted.append(chosen_qid)
+                if "PER_PROPOSAL_VOICE" not in q_by_id[chosen_qid]["protected_lanes"]:
+                    q_by_id[chosen_qid]["protected_lanes"].append("PER_PROPOSAL_VOICE")
+            if len(shortlisted) < cap:
+                null_cand = next(
+                    (
+                        q["question_id"]
+                        for q in questions
+                        if q["question_id"] not in shortlisted and str(q.get("null_value_mde", "")).strip()
+                    ),
+                    None,
+                )
+                if null_cand:
+                    shortlisted.append(null_cand)
+                    q_by_id[null_cand]["protected_lanes"].append("INFORMATIVE_NULL")
+            if len(shortlisted) < cap:
+                risk_cand = next(
+                    (
+                        q["question_id"]
+                        for q in questions
+                        if q["question_id"] not in shortlisted
+                        and (q.get("high_risk") or q.get("maturity") == MaturityTier.SPARK.value)
+                    ),
+                    None,
+                )
+                if risk_cand:
+                    shortlisted.append(risk_cand)
+                    q_by_id[risk_cand]["protected_lanes"].append("HIGH_RISK_OR_SPARK")
+            for q in questions:
+                if len(shortlisted) >= cap:
+                    break
+                if q["question_id"] not in shortlisted:
+                    shortlisted.append(q["question_id"])
+            short_set = set(shortlisted)
 
-        # 3. Contested / high-risk / SPARK reservation
-        if len(shortlisted) < cap:
-            risk_cand = next(
-                (
-                    q["question_id"]
-                    for q in questions
-                    if q["question_id"] not in shortlisted
-                    and (q.get("high_risk") or q.get("maturity") == MaturityTier.SPARK.value)
-                ),
-                None,
-            )
-            if risk_cand:
-                shortlisted.append(risk_cand)
-                q_by_id[risk_cand]["protected_lanes"].append("HIGH_RISK_OR_SPARK")
-
-        # 4. Fill remaining budget slots in stable order
-        for q in questions:
-            if len(shortlisted) >= cap:
-                break
-            if q["question_id"] not in shortlisted:
-                shortlisted.append(q["question_id"])
-
-        short_set = set(shortlisted)
         for q in questions:
             if q["question_id"] in short_set:
                 q["branch_status"] = "SHORTLISTED"
@@ -2635,7 +3913,7 @@ class PhaseController:
         state["project_status"] = ProjectStatus.LITERATURE_REVIEW.value
         artifacts: list[str] = []
 
-        forbidden_tokens, private_numbers, rare_tuples = self._build_query_privacy_filters(cfg)
+        forbidden_tokens, private_numbers, rare_tuples, privacy_inv_ok = self._build_query_privacy_filters_checked(cfg)
         supplied_records: list[dict[str, Any]] = list(cfg.get("literature_records") or [])
         search_receipts: dict[str, Any] = (
             dict(cfg["search_receipts"]) if isinstance(cfg.get("search_receipts"), dict) else {}
@@ -2648,19 +3926,113 @@ class PhaseController:
 
         shortlisted = [q for q in state.get("candidate_questions", []) if self._is_question_shortlisted(q)]
         forb_lower = {f.lower() for f in forbidden_tokens}
+        active_cons_p4 = state.get("execution_disclosure", {}).get("active_consolidation_id")
+        prov_p4 = [
+            p
+            for p in self.ledgers.read_all("provenance")
+            if not active_cons_p4 or p.get("consolidation_id") == active_cons_p4
+        ]
+        avail_p4 = [
+            ag_n
+            for ag_n, ag_m in (state.get("available_agents") or {}).items()
+            if isinstance(ag_m, dict) and ag_m.get("availability") == Availability.AVAILABLE.value
+        ]
+
+        _recognized_search_routes = {
+            "openalex",
+            "crossref",
+            "pubmed",
+            "europe_pmc",
+            "europepmc",
+            "semantic_scholar",
+            "semanticscholar",
+            "scholar",
+            "local_corpus",
+            "mcp",
+        }
+        _recognized_scholarly_hosts_re = re.compile(
+            r"^https?://(?:[\w\-]+\.)?(?:"
+            r"doi\.org|openalex\.org|crossref\.org|ncbi\.nlm\.nih\.gov|europepmc\.org|"
+            r"semanticscholar\.org|arxiv\.org|biorxiv\.org|ecorxiv\.org|zenodo\.org|"
+            r"gbif\.org|pangaea\.de|nature\.com|science\.org|wiley\.com|springer\.com|"
+            r"sciencedirect\.com|elsevier\.com|oup\.com|tandfonline\.com|mdpi\.com|"
+            r"frontiersin\.org|plos\.org|jstor\.org|lternet\.edu|[\w\-]+\.gov|[\w\-]+\.edu"
+            r")/\S+$",
+            re.IGNORECASE,
+        )
+
+        def _is_verified_receipt(r_val: Any) -> tuple[bool, str]:
+            """C-P1-11: Require structured dict execution receipt with explicit recognized route (never bare strings or route-less dicts!)."""
+            if isinstance(r_val, dict) and r_val.get("executed") is True:
+                rt = str(r_val.get("route") or r_val.get("source") or "").strip()
+                rt_low = rt.lower()
+                rc_cnt = r_val.get("result_count")
+                if rc_cnt is not None and (isinstance(rc_cnt, bool) or not isinstance(rc_cnt, int) or rc_cnt < 0):
+                    return False, "offline_screened_only"
+                if rt and (
+                    rt_low in _recognized_search_routes
+                    or bool(_recognized_scholarly_hosts_re.match(rt))
+                ):
+                    return True, rt
+            return False, "offline_screened_only"
+
+        def _has_scholarly_id(rec_item: dict[str, Any]) -> bool:
+            raw_id = str(
+                rec_item.get("verified_identifier")
+                or rec_item.get("doi")
+                or rec_item.get("url")
+                or rec_item.get("identifier")
+                or ""
+            ).strip()
+            if not raw_id:
+                return False
+            return bool(
+                re.match(r"^10\.\d{4,9}/\S+$", raw_id)
+                or re.match(
+                    r"^(?:doi:\s*10\.\d{4,9}/\S+|pmid:\s*\d{4,10}|pmcid:\s*pmc\d{4,10}|arxiv:\s*\d{4}\.\d{4,5}(?:v\d+)?|isbn:\s*[0-9\-xX]{10,17})$",
+                    raw_id,
+                    re.IGNORECASE,
+                )
+                or _recognized_scholarly_hosts_re.match(raw_id)
+            )
 
         for q in shortlisted:
             qid = q["question_id"]
-            # B12: Build generic construct terms from estimand & mechanism (excluding forbidden/site proper nouns)
-            generic_source = f"{q.get('estimand', '')} {q.get('mechanism_summary', '')}"
+            q_proposers = {
+                str(p.get("agent"))
+                for p in prov_p4
+                if qid in (p.get("mapped_question_ids") or [])
+            }
+            non_prop_reviewers = [a for a in avail_p4 if a not in q_proposers]
+            rev_owner = non_prop_reviewers[0] if non_prop_reviewers else (avail_p4[0] if avail_p4 else "coordinator_offline")
+
+            # B12, C-P1-11 & C-P1-12: Prefer controlled generic construct/mechanism fields before scrubbed prose tokens
+            controlled_fields = [
+                str(q.get(k) or "").strip()
+                for k in ("construct", "mechanism_class", "study_design_class", "estimand_generic")
+                if isinstance(q.get(k), str) and str(q.get(k)).strip()
+            ]
+            generic_source = (
+                " ".join(controlled_fields)
+                if controlled_fields
+                else f"{q.get('mechanism_summary', '')} {q.get('estimand', '')}"
+            )
             raw_words = re.findall(r"[A-Za-z\u4e00-\u9fff]{4,}", generic_source)
-            constructs = [
-                w.lower()
-                for w in raw_words
-                if w.lower() not in forb_lower and not (w[0].isupper() and w[1:].islower() and w.isascii())
-            ][:4]
+            constructs: list[str] = []
+            for w in raw_words:
+                wl = w.lower()
+                if (
+                    wl in forb_lower
+                    or wl in _PHASE4_DIRECTIONAL_NOISE
+                    or (w[0].isupper() and w[1:].islower() and w.isascii())
+                    or wl in constructs
+                ):
+                    continue
+                constructs.append(wl)
+                if len(constructs) >= 4:
+                    break
             if not constructs:
-                constructs = ["ecological", "mechanism"]
+                constructs = ["ecological", "process"]
 
             registers = (
                 ("subfield", build_construct_only_query(constructs, register="subfield")),
@@ -2669,10 +4041,21 @@ class PhaseController:
                 ("REVERSE_NOVELTY_KILLER", build_construct_only_query(constructs, ["contradiction", "null", "artifact"])),
             )
             allowed_queries: list[str] = []
+            any_executed_for_q = False
             for reg_name, q_str in registers:
-                ok, reason = screen_query(q_str, forbidden_tokens, private_numbers, rare_tuples)
-                # B5: Never log executed=True unless a real search receipt exists for that screened query!
-                query_executed = bool(ok and q_str in search_receipts)
+                if not privacy_inv_ok:
+                    ok, reason = False, "privacy_inventory_incomplete_withheld"
+                else:
+                    ok, reason = screen_query(q_str, forbidden_tokens, private_numbers, rare_tuples)
+                receipt_ok, route_str = _is_verified_receipt(search_receipts.get(q_str))
+                query_executed = bool(ok and receipt_ok)
+                if query_executed:
+                    any_executed_for_q = True
+                eff_route = (
+                    f"{route_str}|reviewer={rev_owner}"
+                    if reg_name == "REVERSE_NOVELTY_KILLER"
+                    else route_str
+                )
                 self.ledgers.append_query(
                     query=q_str,
                     allowed=ok,
@@ -2680,13 +4063,21 @@ class PhaseController:
                     question_id=qid,
                     register=reg_name,
                     executed=query_executed,
-                    route=str(search_receipts.get(q_str) or "offline_screened_only"),
+                    route=eff_route,
                 )
                 if ok:
-                    allowed_queries.append(f"[{reg_name}] {q_str}")
+                    owner_note = f" (assigned_reviewer={rev_owner})" if reg_name == "REVERSE_NOVELTY_KILLER" else ""
+                    allowed_queries.append(f"[{reg_name}{owner_note}] {q_str}")
 
             q_lit = [r for r in supplied_records if r.get("question_id") in {None, qid}]
-            if not q_lit:
+            verified_non_memory_lit = [
+                r
+                for r in q_lit
+                if str(r.get("reading_depth", "RECORD-ONLY")).upper().replace("_", "-") != "MEMORY"
+                and str(r.get("source", "")).upper() != "MEMORY"
+                and _has_scholarly_id(r)
+            ]
+            if not verified_non_memory_lit and not any_executed_for_q:
                 q["literature_status"] = "LITERATURE_UNAVAILABLE"
                 q["originality_status"] = "UNVERIFIED"
             else:
@@ -2696,7 +4087,7 @@ class PhaseController:
             max_depth = "NONE"
             for rec in q_lit:
                 depth = str(rec.get("reading_depth", "RECORD-ONLY")).upper().replace("_", "-")
-                if depth not in READING_DEPTHS_4:
+                if depth not in READING_DEPTHS_4 and depth != "MEMORY":
                     depth = "RECORD-ONLY"
                 if _READING_DEPTH_RANK.get(depth, 0) > _READING_DEPTH_RANK.get(max_depth, 0):
                     max_depth = depth
@@ -2713,20 +4104,21 @@ class PhaseController:
                         f"}}"
                     )
                 if rec.get("claims_already_solved"):
-                    if self._validate_novelty_stop_fulltext(rec, q):
+                    # C-P0-08: Require explicit question_id and estimand_version match so unscoped/stale records never veto!
+                    if rec.get("question_id") == qid and self._validate_novelty_stop_fulltext(rec, q):
                         novelty_veto = True
                         conflict_lines.append(
                             f"- `{qid}` FULL-TEXT verified prior solution: {rec.get('title')} ({rec_id})"
                         )
                     else:
                         conflict_lines.append(
-                            f"- `{qid}` unverified novelty challenge (insufficient depth `{depth}` or missing quote_verified; veto blocked): {rec.get('title')}"
+                            f"- `{qid}` unverified novelty challenge (insufficient depth `{depth}`, missing question/estimand binding, or missing quote_verified; veto blocked): {rec.get('title')}"
                         )
 
             if novelty_veto:
                 q["originality_status"] = "SOLVED_IN_FULLTEXT"
                 q["verdict"] = CandidateVerdict.STOP.value
-            elif q_lit:
+            elif verified_non_memory_lit or any_executed_for_q:
                 q["originality_status"] = "SCREENED_OPEN"
 
             novelty_rows.append(
@@ -2796,85 +4188,171 @@ class PhaseController:
         self,
         cfg: dict[str, Any],
     ) -> tuple[set[str], set[str], list[set[str]]]:
+        forb, priv, rare, _ = self._build_query_privacy_filters_checked(cfg)
+        return forb, priv, rare
+
+    def _build_query_privacy_filters_checked(
+        self,
+        cfg: dict[str, Any],
+    ) -> tuple[set[str], set[str], list[set[str]], bool]:
         forbidden = {str(x) for x in (cfg.get("forbidden_query_tokens") or []) if str(x).strip()}
+        priv_nums = {str(x) for x in (cfg.get("private_dataset_numbers") or []) if str(x).strip()}
+        inventory_ok = True
+
         for fpath in self.workspace.iter_raw_files():
             stem = fpath.stem
             if len(stem) >= 4 and stem.lower() not in {"data", "soil", "flux", "plot", "site", "readme"}:
                 forbidden.add(stem)
 
-        # B12: Load unit IDs from holdout_sealed.json and materialized discovery partition tables
+        # B12 & C-P1-12: Load ALL unit IDs (including numeric IDs!) from holdout_sealed.json & discovery tables
         unit_col_hint: str | None = None
         sealed_path = self.workspace.workspace_root / "_internal" / "partitions" / "holdout_sealed.json"
         if sealed_path.is_file():
             try:
                 sm = json.loads(sealed_path.read_text(encoding="utf-8"))
                 unit_col_hint = str(sm.get("unit_column") or "").strip() or None
-                for uid in list(sm.get("holdout_units") or []) + list(sm.get("holdout_canon_units") or []):
+                for uid in (
+                    list(sm.get("holdout_units") or [])
+                    + list(sm.get("holdout_canon_units") or [])
+                    + list(sm.get("discovery_units") or [])
+                    + list(sm.get("discovery_canon_units") or [])
+                ):
                     u_str = str(uid).strip()
-                    if len(u_str) >= 2 and not u_str.isdigit():
+                    if not u_str:
+                        continue
+                    if u_str.isdigit():
+                        if len(u_str) >= 2:
+                            priv_nums.add(u_str)
+                    elif len(u_str) >= 2:
                         forbidden.add(u_str)
             except (OSError, json.JSONDecodeError):
-                pass
+                inventory_ok = False
 
+        # C-P1-12: Scan all tabular discovery files sniffing actual delimiter across ALL identifier/label columns!
         part_dir = self.workspace.workspace_root / "_internal" / "partitions" / "discovery"
-        if part_dir.is_dir():
-            for p_csv in sorted(part_dir.rglob("*.csv")):
-                try:
-                    with p_csv.open("r", encoding="utf-8", errors="replace", newline="") as fh:
-                        reader = csv.DictReader(fh)
-                        headers = reader.fieldnames or []
-                        target_h = next(
-                            (
-                                h
-                                for h in headers
-                                if (unit_col_hint and h.strip().casefold() == unit_col_hint.casefold())
-                                or h.strip().lower().endswith("_id")
-                            ),
-                            None,
-                        )
-                        if target_h:
-                            for row_i, row in enumerate(reader):
-                                if row_i >= 500:
-                                    break
-                                u_str = str(row.get(target_h) or "").strip()
-                                if len(u_str) >= 2 and not u_str.isdigit():
-                                    forbidden.add(u_str)
-                except OSError:
+        priority_lower = {u.lower() for u in UNIT_CANDIDATE_PRIORITY}
+        id_col_suffixes = (
+            "_id",
+            "_code",
+            "_name",
+            "_label",
+            "_tag",
+            "_key",
+            "station",
+            "site",
+            "plot",
+            "location",
+            "locality",
+            "village",
+            "county",
+            "province",
+            "region",
+            "reserve",
+            "forest",
+            "farm",
+            "ranch",
+            "pasture",
+            "paddock",
+            "transect",
+            "watershed",
+            "catchment",
+            "block",
+            "collar",
+            "chamber",
+        )
+        raw_has_tabular = any(
+            f.suffix.lower() in {".csv", ".tsv", ".xlsx"} for f in self.workspace.iter_raw_files()
+        )
+        scan_dir = part_dir if part_dir.is_dir() else self.workspace.data_dir
+        scanned_table_count = 0
+        if scan_dir.is_dir():
+            for p_tab in sorted(scan_dir.rglob("*")):
+                if not p_tab.is_file() or p_tab.suffix.lower() not in {".csv", ".tsv", ".txt", ".xlsx"}:
                     continue
+                if scan_dir == self.workspace.data_dir and self.workspace.workspace_root in p_tab.parents:
+                    continue
+                try:
+                    if p_tab.suffix.lower() == ".xlsx":
+                        xlsx_parsed = self.workspace._read_xlsx_rows_for_split(p_tab)
+                        if xlsx_parsed is None:
+                            continue
+                        headers, x_rows = xlsx_parsed
+                        dict_rows = [
+                            {headers[ci]: (xr[ci] if ci < len(xr) else "") for ci in range(len(headers))}
+                            for xr in x_rows
+                        ]
+                    else:
+                        raw_b = p_tab.read_bytes()
+                        txt_tab, _ = self.workspace._decode_csv_text(raw_b)
+                        delim = self.workspace._sniff_delimiter(txt_tab, p_tab.suffix)
+                        reader = csv.DictReader(io.StringIO(txt_tab), delimiter=delim)
+                        headers = list(reader.fieldnames or [])
+                        dict_rows = list(reader)
+                    scanned_table_count += 1
+                    id_headers = [
+                        h
+                        for h in headers
+                        if h
+                        and (
+                            (unit_col_hint and h.strip().casefold() == unit_col_hint.casefold())
+                            or h.strip().lower() in priority_lower
+                            or h.strip().lower().endswith(id_col_suffixes)
+                            or h.strip().lower().startswith(
+                                ("location_", "locality_", "site_", "plot_", "station_", "id_", "region_", "reserve_")
+                            )
+                        )
+                    ]
+                    if id_headers:
+                        for row in dict_rows:
+                            for th in id_headers:
+                                u_str = str(row.get(th) or "").strip()
+                                if not u_str:
+                                    continue
+                                if u_str.isdigit():
+                                    if len(u_str) >= 2:
+                                        priv_nums.add(u_str)
+                                elif len(u_str) >= 2:
+                                    forbidden.add(u_str)
+                except (OSError, csv.Error):
+                    inventory_ok = False
+                    continue
+        if raw_has_tabular and part_dir.is_dir() and scanned_table_count == 0:
+            inventory_ok = False
 
-        priv_nums = {str(x) for x in (cfg.get("private_dataset_numbers") or []) if str(x).strip()}
         brief_path = self.workspace.workspace_root / "01_DATA_ASSETS" / "FACTS_ONLY_BRIEF.md"
         if brief_path.is_file():
             try:
                 btxt = brief_path.read_text(encoding="utf-8")
-                for n_match in re.findall(r"\b\d+\.\d{2,}\b", btxt):
+                for n_match in re.findall(r"\b\d+\.\d+\b", btxt):
                     if len(n_match.replace(".", "")) >= 4:
                         priv_nums.add(n_match)
             except OSError:
-                pass
+                inventory_ok = False
         rare_tuples = [
             {str(item) for item in tup if str(item).strip()}
             for tup in (cfg.get("rare_identifying_tuples") or [])
             if isinstance(tup, (list, set, tuple))
         ]
-        return forbidden, priv_nums, rare_tuples
+        return forbidden, priv_nums, rare_tuples, inventory_ok
 
     def _validate_novelty_stop_fulltext(self, rec: dict[str, Any], q_record: dict[str, Any]) -> bool:
+        cur_ev = int(q_record.get("estimand_version", 1))
+        rec_for_eval = dict(rec)
+        if rec_for_eval.get("estimand_version") is None and cur_ev == 1:
+            rec_for_eval["estimand_version"] = 1
         sg = _try_import_safeguards()
-        if sg is not None and hasattr(sg, "validate_novelty_stop_fulltext"):
-            out = sg.validate_novelty_stop_fulltext([rec], target_estimand=q_record.get("estimand"))
-            if isinstance(out, tuple) and len(out) >= 1:
-                return bool(out[0])
-            if isinstance(out, bool):
-                return out
-
-        return (
-            str(rec.get("reading_depth", "")).upper() == "FULL-TEXT"
-            and bool(str(rec.get("verified_identifier") or rec.get("doi") or rec.get("url") or "").strip())
-            and bool(rec.get("quote_verified") is True)
-            and bool(str(rec.get("verified_quote", "")).strip())
-            and bool(rec.get("estimand_matches", True))
+        if sg is None or not hasattr(sg, "validate_novelty_stop_fulltext"):
+            # C-P0-08: Fail closed whenever safeguards fulltext validator is unavailable!
+            return False
+        out = sg.validate_novelty_stop_fulltext(
+            [rec_for_eval],
+            target_estimand=q_record.get("estimand"),
+            target_question_id=q_record.get("question_id"),
+            target_estimand_version=cur_ev,
         )
+        if isinstance(out, tuple) and len(out) >= 1:
+            return bool(out[0])
+        return bool(out) if isinstance(out, bool) else False
 
     # =========================================================================
     # PHASE 5: Role-Rotating Debate, Stored-Stance Gate & Mandatory Test Step
@@ -2913,7 +4391,7 @@ class PhaseController:
         active_agents = self.registry.get_active_discovery_agents()
         limits = BudgetLimits.from_dict(state["resource_usage"]["limits"])
         max_rounds = min(3, max(1, int(limits.max_debate_rounds)))
-        budget_held_by_pi = self._is_decision_d_held_by_pi()
+        budget_held_by_pi = self._is_decision_d_held_by_pi(state.get("project_id"))
 
         shortlisted = [
             q
@@ -2935,10 +4413,15 @@ class PhaseController:
             if not active_agents:
                 break
 
-            # N1: Freeze an immutable copy of q in turn_cache so packet_sha256 NEVER drifts across host_bridge resumes!
-            frozen_q_key = f"_FROZEN_Q_{qid}"
+            est_ver = int(q.get("estimand_version", 1))
+            # N1 & P2-4 & C-P1-20: Key frozen question snapshot by (qid, estimand_version) so version bumps refresh packets!
+            frozen_q_key = f"_FROZEN_Q_{qid}_V{est_ver}"
+            legacy_q_key = f"_FROZEN_Q_{qid}"
             if isinstance(turn_cache.get(frozen_q_key), dict):
                 q_frozen = copy.deepcopy(turn_cache[frozen_q_key])
+            elif est_ver == 1 and isinstance(turn_cache.get(legacy_q_key), dict):
+                q_frozen = copy.deepcopy(turn_cache[legacy_q_key])
+                turn_cache[frozen_q_key] = copy.deepcopy(q_frozen)
             else:
                 q_frozen = copy.deepcopy(q)
                 turn_cache[frozen_q_key] = copy.deepcopy(q_frozen)
@@ -2949,50 +4432,112 @@ class PhaseController:
             pending_decision_rule: str | None = None
             pending_binding: dict[str, str] = {}
 
+            # C-P1-14 & P2-3: Order active agents so distinct verified_family voices rotate across roles first
+            avail_meta = state.get("available_agents") or {}
+            distinct_fam_agents: list[str] = []
+            extra_fam_agents: list[str] = []
+            seen_role_fams: set[str] = set()
+            for cand_ag in active_agents:
+                ag_info = avail_meta.get(cand_ag) or {}
+                fam_cand = str(ag_info.get("verified_family") or ag_info.get("family") or cand_ag)
+                if fam_cand not in seen_role_fams:
+                    seen_role_fams.add(fam_cand)
+                    distinct_fam_agents.append(cand_ag)
+                else:
+                    extra_fam_agents.append(cand_ag)
+            ordered_role_pool = distinct_fam_agents + extra_fam_agents
+
             all_roles = ("ADVOCATE", "SKEPTIC", "METHOD_VERIFIER")
-            roles = (
-                all_roles[: min(3, max(2, len(active_agents)))]
-                if limits.mode == "Quick"
-                else all_roles
-            )
-            role_assignment: list[tuple[str, str, bool]] = []
-            for r_i, role_name in enumerate(roles):
-                ag = active_agents[(q_idx + r_i) % len(active_agents)]
-                same_model_role = len(active_agents) < 3 and any(a == ag for _, a, _ in role_assignment)
-                role_assignment.append((role_name, ag, same_model_role))
+            # C-P1-15: Always schedule all three roles (including regular METHOD_VERIFIER in Quick mode with [SAME_MODEL_ROLE] disclosure)
+            roles = all_roles
 
             stored_stances: dict[tuple[str, str], str] = {}
             agent_primary_stance: dict[str, str] = {}
-            prior_statements: list[dict[str, Any]] = []
-            q_hyps = [h for h in state.get("active_hypotheses", []) if h.get("question_id") == qid]
-            all_ev_records = self.ledgers.read_all("evidence")
-            q_ev_records = [ev for ev in all_ev_records if ev.get("question_id") in {None, qid}]
-            known_ev_ids: set[str] = {
-                str(ev.get("record_id") or ev.get("claim_id"))
-                for ev in all_ev_records
-                if (ev.get("record_id") or ev.get("claim_id"))
-            }
-            seen_evidence_ids: set[str] = set()
             last_seen_rev_by_slot: dict[tuple[str, str], int] = {}
-            current_max_ev_seq = max(
-                (int(ev.get("ledger_seq", i + 1)) for i, ev in enumerate(all_ev_records)),
-                default=0,
-            )
-            structured_test_step_done = False
             dispute_open = False
+            prior_cycle_stances: dict[tuple[str, str], str] = {}
+            prior_cycle_primary: dict[str, str] = {}
+            prior_cycle_last_rev: dict[tuple[str, str], int] = {}
+            prior_cycle_dispute = False
+            persisted_stance_state = turn_cache.get(f"_STANCE_STATE_{qid}_V{est_ver}")
+            if isinstance(persisted_stance_state, dict):
+                for sk_raw, sv_raw in (persisted_stance_state.get("stored_stances") or {}).items():
+                    if "::" in str(sk_raw) and sv_raw:
+                        ag_p, rl_p = str(sk_raw).split("::", 1)
+                        prior_cycle_stances[(ag_p, rl_p)] = str(sv_raw)
+                for ag_p, sv_raw in (persisted_stance_state.get("agent_primary_stance") or {}).items():
+                    if ag_p and sv_raw:
+                        prior_cycle_primary[str(ag_p)] = str(sv_raw)
+                for sk_raw, rv_raw in (persisted_stance_state.get("last_seen_rev_by_slot") or {}).items():
+                    if "::" in str(sk_raw) and isinstance(rv_raw, int):
+                        ag_p, rl_p = str(sk_raw).split("::", 1)
+                        prior_cycle_last_rev[(ag_p, rl_p)] = int(rv_raw)
+                prior_cycle_dispute = bool(persisted_stance_state.get("dispute_open", False))
+
+            # C-P1-13: Seed immediately if no cached R1 turns exist, AND also seed unplayed slots as soon as any stale R1 cache misses!
+            has_cached_r1_turns = any(
+                isinstance(turn_cache.get(f"P5_{qid}_R1_{rl}"), dict)
+                and bool((turn_cache.get(f"P5_{qid}_R1_{rl}") or {}).get("output_text"))
+                for rl in roles
+            )
+            replaying_cached_prefix = has_cached_r1_turns
+            if not has_cached_r1_turns:
+                stored_stances.update(prior_cycle_stances)
+                agent_primary_stance.update(prior_cycle_primary)
+                last_seen_rev_by_slot.update(prior_cycle_last_rev)
+                dispute_open = prior_cycle_dispute
+
+            prior_statements: list[dict[str, Any]] = []
+            q_hyps = [
+                h
+                for h in state.get("active_hypotheses", [])
+                if h.get("question_id") == qid and int(h.get("estimand_version", est_ver)) == est_ver
+            ]
+            seen_evidence_ids: set[str] = set()
+            structured_test_step_done = False
+            cur_pid = str(state.get("project_id") or "").strip()
 
             q_heading = q_frozen.get("title") or q_frozen.get("question_text") or q_frozen.get("question") or qid
             cross_review_lines.append(f"## `{qid}` — {q_heading}")
 
             for rnd in range(1, max_rounds + 1):
                 round_new_evidence: set[str] = set()
+                # C-P1-15: In Deep mode Round >= 2 with an open dispute, swap ADVOCATE and SKEPTIC directly
+                base_ags = [
+                    ordered_role_pool[(q_idx + r_i) % len(ordered_role_pool)]
+                    for r_i in range(len(roles))
+                ]
+                if limits.mode == "Deep" and rnd >= 2 and dispute_open and len(base_ags) >= 2 and (rnd % 2) == 0:
+                    base_ags[0], base_ags[1] = base_ags[1], base_ags[0]
+
+                role_assignment: list[tuple[str, str, bool]] = []
+                assigned_fams_in_rnd: set[str] = set()
+                for r_i, role_name in enumerate(roles):
+                    ag = base_ags[r_i]
+                    ag_info = avail_meta.get(ag) or {}
+                    ag_fam = str(ag_info.get("verified_family") or ag_info.get("family") or ag)
+                    same_model_role = any(a == ag for _, a, _ in role_assignment) or (
+                        ag_fam != "UNVERIFIED" and ag_fam in assigned_fams_in_rnd
+                    )
+                    assigned_fams_in_rnd.add(ag_fam)
+                    role_assignment.append((role_name, ag, same_model_role))
+
                 for role_name, ag, same_role in role_assignment:
-                    live_turn_agents = self.registry.get_active_discovery_agents()
-                    if ag not in live_turn_agents and live_turn_agents:
-                        ag = live_turn_agents[0]
-                        same_role = True
-                    slot_key = (ag, role_name)
                     tid = f"P5_{qid}_R{rnd}_{role_name}"
+                    cached_entry = turn_cache.get(tid)
+
+                    # R3-1: Restore cached actual executing agent BEFORE building packet so fallback replies
+                    # never mis-attribute to a 0-output exhausted provider on fresh-process resume (INV-04)!
+                    if isinstance(cached_entry, dict) and cached_entry.get("agent") and cached_entry.get("output_text"):
+                        ag = str(cached_entry["agent"])
+                        same_role = bool(cached_entry.get("same_role", same_role))
+                    else:
+                        live_turn_agents = self.registry.get_active_discovery_agents()
+                        if ag not in live_turn_agents and live_turn_agents:
+                            ag = live_turn_agents[0]
+                            same_role = True
+
+                    slot_key = (ag, role_name)
                     node = DAGNode(
                         task_id=tid,
                         phase=PhaseId.PHASE_5_DISCUSSION.value,
@@ -3003,6 +4548,32 @@ class PhaseController:
                         is_new_exploration=(rnd >= 2),
                     )
                     self.scheduler.add_node(node)
+
+                    # C-P1-13 & R4-P1-2: Refresh project-scoped pre-falsification evidence ledger snapshot before each turn
+                    all_ev_records = [
+                        ev
+                        for ev in self.ledgers.read_all("evidence")
+                        if (not cur_pid or not ev.get("project_id") or str(ev.get("project_id")) == cur_pid)
+                        and str(ev.get("basis_and_location") or "") != "06_FALSIFICATION/COUNTEREXAMPLES.md"
+                    ]
+                    q_ev_records = [
+                        ev
+                        for ev in all_ev_records
+                        if ev.get("question_id") in {None, qid}
+                        and (
+                            (ev.get("estimand_version") is None and est_ver == 1)
+                            or int(ev.get("estimand_version") or -1) == est_ver
+                        )
+                    ]
+                    known_ev_ids = {
+                        str(ev.get("record_id") or ev.get("claim_id"))
+                        for ev in all_ev_records
+                        if (ev.get("record_id") or ev.get("claim_id"))
+                    }
+                    current_max_ev_seq = max(
+                        (int(ev.get("ledger_seq", i + 1)) for i, ev in enumerate(all_ev_records)),
+                        default=0,
+                    )
 
                     ag_tier = self._provider_consent_tier(ag, cfg)
                     ev_for_pkt = (
@@ -3021,12 +4592,41 @@ class PhaseController:
                         stored_prior_stance=stored_stances.get(slot_key),
                     )
                     pkt_sha = sha256_text(pkt)
-                    cached_entry = turn_cache.get(tid)
+                    turn_ev_seq_recorded = current_max_ev_seq
 
-                    if isinstance(cached_entry, dict) and cached_entry.get("packet_sha256") == pkt_sha:
+                    if (
+                        replaying_cached_prefix
+                        and isinstance(cached_entry, dict)
+                        and cached_entry.get("packet_sha256") == pkt_sha
+                        and cached_entry.get("output_text") is not None
+                        and int(cached_entry.get("estimand_version", est_ver)) == est_ver
+                        and self._cached_turn_integrity_ok(cached_entry)
+                    ):
                         raw_out_txt = str(cached_entry.get("output_text") or "")
+                        turn_ev_seq_recorded = int(cached_entry.get("max_ev_seq_at_turn", current_max_ev_seq))
                         self.scheduler.mark_completed(tid, state=state)
                     else:
+                        if replaying_cached_prefix:
+                            replaying_cached_prefix = False
+                            for p_sk, p_st in prior_cycle_stances.items():
+                                stored_stances.setdefault(p_sk, p_st)
+                            for p_ag, p_pr in prior_cycle_primary.items():
+                                agent_primary_stance.setdefault(p_ag, p_pr)
+                            for p_sk, p_rv in prior_cycle_last_rev.items():
+                                last_seen_rev_by_slot.setdefault(p_sk, p_rv)
+                            dispute_open = dispute_open or prior_cycle_dispute
+                            if slot_key in stored_stances:
+                                pkt = self._build_phase5_packet(
+                                    q_frozen,
+                                    role_name,
+                                    rnd,
+                                    same_role,
+                                    competing_hypotheses=q_hyps,
+                                    registered_evidence=ev_for_pkt,
+                                    prior_round_statements=prior_statements,
+                                    stored_prior_stance=stored_stances.get(slot_key),
+                                )
+                                pkt_sha = sha256_text(pkt)
                         can_run, budget_reason = self.scheduler.can_dispatch_task(node, state["resource_usage"], limits)
                         if not can_run:
                             if budget_reason in {
@@ -3061,8 +4661,7 @@ class PhaseController:
                                 metadata={"required_consent_tier": ag_tier},
                             )
                             self.scheduler.mark_running(tid, state=state)
-                            res = self.registry.run_task(ag, task)
-                            self._record_agent_session(state, task, res)
+                            res = self._dispatch_agent_task(ag, task, state=state, limits=limits)
                         finally:
                             self.workspace.cleanup_staging_dir(staging)
 
@@ -3073,41 +4672,42 @@ class PhaseController:
                                 same_role = True
                                 slot_key = (ag, role_name)
                                 node.assigned_agent = ag
-                                ag_tier = self._provider_consent_tier(ag, cfg)
-                                ev_for_pkt = (
-                                    _strip_numeric_aggregates_from_tests(q_ev_records)
-                                    if ag_tier == ConsentTier.BRIEF_ONLY.value
-                                    else q_ev_records
-                                )
-                                pkt = self._build_phase5_packet(
-                                    q_frozen,
-                                    role_name,
-                                    rnd,
-                                    same_role,
-                                    competing_hypotheses=q_hyps,
-                                    registered_evidence=ev_for_pkt,
-                                    prior_round_statements=prior_statements,
-                                    stored_prior_stance=stored_stances.get(slot_key),
-                                )
-                                pkt_sha = sha256_text(pkt)
-                                staging_fb = self.workspace.create_external_staging_dir(prefix=f"eco_task_p5fb_{qid}_")
-                                try:
-                                    fb_task = AgentTask(
-                                        task_id=tid,
-                                        agent_name=ag,
-                                        role=role_name,
-                                        phase=PhaseId.PHASE_5_DISCUSSION.value,
-                                        packet_text=pkt,
-                                        packet_sha256=pkt_sha,
-                                        staging_dir=staging_fb,
-                                        timeout_s=limits.agent_timeout_s,
-                                        question_id=qid,
-                                        metadata={"required_consent_tier": ag_tier},
+                                can_fb, _ = self.scheduler.can_dispatch_task(node, state["resource_usage"], limits)
+                                if can_fb:
+                                    ag_tier = self._provider_consent_tier(ag, cfg)
+                                    ev_for_pkt = (
+                                        _strip_numeric_aggregates_from_tests(q_ev_records)
+                                        if ag_tier == ConsentTier.BRIEF_ONLY.value
+                                        else q_ev_records
                                     )
-                                    res = self.registry.run_task(ag, fb_task)
-                                    self._record_agent_session(state, fb_task, res)
-                                finally:
-                                    self.workspace.cleanup_staging_dir(staging_fb)
+                                    pkt = self._build_phase5_packet(
+                                        q_frozen,
+                                        role_name,
+                                        rnd,
+                                        same_role,
+                                        competing_hypotheses=q_hyps,
+                                        registered_evidence=ev_for_pkt,
+                                        prior_round_statements=prior_statements,
+                                        stored_prior_stance=stored_stances.get(slot_key),
+                                    )
+                                    pkt_sha = sha256_text(pkt)
+                                    staging_fb = self.workspace.create_external_staging_dir(prefix=f"eco_task_p5fb_{qid}_")
+                                    try:
+                                        fb_task = AgentTask(
+                                            task_id=tid,
+                                            agent_name=ag,
+                                            role=role_name,
+                                            phase=PhaseId.PHASE_5_DISCUSSION.value,
+                                            packet_text=pkt,
+                                            packet_sha256=pkt_sha,
+                                            staging_dir=staging_fb,
+                                            timeout_s=limits.agent_timeout_s,
+                                            question_id=qid,
+                                            metadata={"required_consent_tier": ag_tier},
+                                        )
+                                        res = self._dispatch_agent_task(ag, fb_task, state=state, limits=limits)
+                                    finally:
+                                        self.workspace.cleanup_staging_dir(staging_fb)
 
                         if res.status == TaskStatus.AWAITING_HOST.value:
                             self.scheduler.mark_awaiting_host(tid, state=state)
@@ -3124,7 +4724,20 @@ class PhaseController:
                             continue
 
                         raw_out_txt = res.output_text
-                        turn_cache[tid] = {"packet_sha256": pkt_sha, "output_text": raw_out_txt}
+                        turn_cache[tid] = {
+                            "agent": ag,
+                            "reported_model": res.reported_model,
+                            "transport": res.transport,
+                            "raw_stdout_path": res.raw_stdout_path,
+                            "raw_stdout_sha256": res.raw_stdout_sha256,
+                            "output_sha256": sha256_text(raw_out_txt),
+                            "role": role_name,
+                            "same_role": same_role,
+                            "estimand_version": est_ver,
+                            "packet_sha256": pkt_sha,
+                            "max_ev_seq_at_turn": current_max_ev_seq,
+                            "output_text": raw_out_txt,
+                        }
                         self._save_turn_cache("phase5_turn_cache.json", turn_cache)
                         self.scheduler.mark_completed(tid, state=state)
 
@@ -3135,12 +4748,64 @@ class PhaseController:
                     seen_evidence_ids |= new_ev_ids
                     if turn["discriminating_test"]:
                         pending_mvt_text = turn["discriminating_test"]
+                    if role_name == "METHOD_VERIFIER" and limits.mode == "Quick":
+                        parsed_mv = _try_extract_json_dict(raw_out_txt)
+                        mv_nc_ok = False
+                        mv_turn_contributed = bool(turn["discriminating_test"])
+                        if isinstance(parsed_mv, dict) and isinstance(
+                            parsed_mv.get("NEGATIVE_CONTROL") or parsed_mv.get("negative_control"), dict
+                        ):
+                            nc_mv_raw = parsed_mv.get("NEGATIVE_CONTROL") or parsed_mv.get("negative_control")
+                            try:
+                                nc_mv_chk = NegativeControlSpec.from_any(nc_mv_raw, strict=True)
+                                if (
+                                    nc_mv_chk.target_threat.strip()
+                                    and nc_mv_chk.unit_of_permutation_or_comparison.strip()
+                                    and nc_mv_chk.expected_bias_signature.strip()
+                                ):
+                                    pending_nc_dict = nc_mv_raw
+                                    mv_nc_ok = True
+                                    mv_turn_contributed = True
+                            except ValueError:
+                                mv_nc_ok = False
+                        elif isinstance(q.get("negative_control"), dict):
+                            try:
+                                nc_q_chk = NegativeControlSpec.from_any(q["negative_control"], strict=True)
+                                mv_nc_ok = bool(
+                                    nc_q_chk.target_threat.strip()
+                                    and nc_q_chk.unit_of_permutation_or_comparison.strip()
+                                    and nc_q_chk.expected_bias_signature.strip()
+                                )
+                            except ValueError:
+                                mv_nc_ok = False
+                        if isinstance(parsed_mv, dict) and (
+                            parsed_mv.get("DECISION_RULE")
+                            or parsed_mv.get("decision_rule")
+                            or parsed_mv.get("test_that_would_settle_it")
+                        ):
+                            mv_turn_contributed = True
+                        mv_settle = str(
+                            turn["discriminating_test"]
+                            or (
+                                (
+                                    parsed_mv.get("test_that_would_settle_it")
+                                    or parsed_mv.get("DECISION_RULE")
+                                    or parsed_mv.get("decision_rule")
+                                )
+                                if isinstance(parsed_mv, dict)
+                                else ""
+                            )
+                            or ""
+                        ).strip()
+                        mv_wedge = bool(str(q.get("prediction_wedge") or "").strip())
+                        if mv_turn_contributed and mv_nc_ok and len(mv_settle) >= 16 and mv_wedge:
+                            structured_test_step_done = True
 
                     # N5: Never fabricate a role-based stance when agent output lacks an explicit valid stance token!
                     cur_stance = turn["stance"]
                     role_tag = " [SAME_MODEL_ROLE]" if same_role else ""
                     if cur_stance is None:
-                        last_seen_rev_by_slot[slot_key] = current_max_ev_seq
+                        last_seen_rev_by_slot[slot_key] = turn_ev_seq_recorded
                         cross_review_lines.append(
                             f"- Round {rnd} `{role_name}` (`{ag}`{role_tag}): `UNPARSED_TURN` (no explicit stance token) | {turn['summary']}"
                         )
@@ -3157,6 +4822,8 @@ class PhaseController:
                             logical_defect=turn["logical_defect"],
                             last_seen_revision=slot_last_rev,
                             question_id=qid,
+                            project_id=cur_pid or None,
+                            estimand_version=est_ver,
                         )
                         if shift_ok:
                             stored_stances[slot_key] = cur_stance
@@ -3168,7 +4835,7 @@ class PhaseController:
                     else:
                         stored_stances[slot_key] = cur_stance
 
-                    last_seen_rev_by_slot[slot_key] = current_max_ev_seq
+                    last_seen_rev_by_slot[slot_key] = turn_ev_seq_recorded
                     if not same_role or ag not in agent_primary_stance:
                         agent_primary_stance[ag] = stored_stances[slot_key]
 
@@ -3183,6 +4850,14 @@ class PhaseController:
                             "test_proposal": turn["discriminating_test"],
                         }
                     )
+                    # C-P1-13: Persist question stance state on disk for crash/resume auditability
+                    turn_cache[f"_STANCE_STATE_{qid}_V{est_ver}"] = {
+                        "stored_stances": {f"{k[0]}::{k[1]}": v for k, v in stored_stances.items()},
+                        "agent_primary_stance": dict(agent_primary_stance),
+                        "last_seen_rev_by_slot": {f"{k[0]}::{k[1]}": v for k, v in last_seen_rev_by_slot.items()},
+                        "dispute_open": dispute_open,
+                    }
+                    self._save_turn_cache("phase5_turn_cache.json", turn_cache)
                     cross_review_lines.append(
                         f"- Round {rnd} `{role_name}` (`{ag}`{role_tag}): stance=`{stored_stances[slot_key]}` | {turn['summary']}"
                     )
@@ -3201,14 +4876,18 @@ class PhaseController:
                 if stop_arg:
                     active_agents = self.registry.get_active_discovery_agents()
                     if run_test_turn and active_agents:
-                        cand_verifier = (
-                            role_assignment[2][1]
-                            if len(role_assignment) >= 3
-                            else active_agents[(q_idx + len(role_assignment)) % len(active_agents)]
-                        )
-                        verifier_ag = cand_verifier if cand_verifier in active_agents else active_agents[0]
-                        td_tier = self._provider_consent_tier(verifier_ag, cfg)
                         td_tid = f"P5_{qid}_MANDATORY_TEST_DESIGN"
+                        td_cached = turn_cache.get(td_tid)
+                        if isinstance(td_cached, dict) and td_cached.get("agent") and td_cached.get("output_text"):
+                            verifier_ag = str(td_cached["agent"])
+                        else:
+                            cand_verifier = (
+                                role_assignment[2][1]
+                                if len(role_assignment) >= 3
+                                else active_agents[(q_idx + len(role_assignment)) % len(active_agents)]
+                            )
+                            verifier_ag = cand_verifier if cand_verifier in active_agents else active_agents[0]
+                        td_tier = self._provider_consent_tier(verifier_ag, cfg)
                         td_node = DAGNode(
                             task_id=td_tid,
                             phase=PhaseId.PHASE_5_DISCUSSION.value,
@@ -3218,10 +4897,25 @@ class PhaseController:
                             question_id=qid,
                         )
                         self.scheduler.add_node(td_node)
+                        all_ev_td = [
+                            ev
+                            for ev in self.ledgers.read_all("evidence")
+                            if (not cur_pid or not ev.get("project_id") or str(ev.get("project_id")) == cur_pid)
+                            and str(ev.get("basis_and_location") or "") != "06_FALSIFICATION/COUNTEREXAMPLES.md"
+                        ]
+                        q_ev_td = [
+                            ev
+                            for ev in all_ev_td
+                            if ev.get("question_id") in {None, qid}
+                            and (
+                                (ev.get("estimand_version") is None and est_ver == 1)
+                                or int(ev.get("estimand_version") or -1) == est_ver
+                            )
+                        ]
                         ev_td_pkt = (
-                            _strip_numeric_aggregates_from_tests(q_ev_records)
+                            _strip_numeric_aggregates_from_tests(q_ev_td)
                             if td_tier == ConsentTier.BRIEF_ONLY.value
-                            else q_ev_records
+                            else q_ev_td
                         )
                         td_pkt = self._build_phase5_packet(
                             q_frozen,
@@ -3234,10 +4928,15 @@ class PhaseController:
                             test_design_only=True,
                         )
                         td_sha = sha256_text(td_pkt)
-                        td_cached = turn_cache.get(td_tid)
                         td_out_txt: str | None = None
 
-                        if isinstance(td_cached, dict) and td_cached.get("packet_sha256") == td_sha:
+                        if (
+                            isinstance(td_cached, dict)
+                            and td_cached.get("packet_sha256") == td_sha
+                            and td_cached.get("output_text") is not None
+                            and int(td_cached.get("estimand_version", est_ver)) == est_ver
+                            and self._cached_turn_integrity_ok(td_cached)
+                        ):
                             td_out_txt = str(td_cached.get("output_text") or "")
                             self.scheduler.mark_completed(td_tid, state=state)
                         else:
@@ -3276,8 +4975,7 @@ class PhaseController:
                                         metadata={"required_consent_tier": td_tier},
                                     )
                                     self.scheduler.mark_running(td_tid, state=state)
-                                    res_td = self.registry.run_task(verifier_ag, td_task)
-                                    self._record_agent_session(state, td_task, res_td)
+                                    res_td = self._dispatch_agent_task(verifier_ag, td_task, state=state, limits=limits)
                                 finally:
                                     self.workspace.cleanup_staging_dir(staging)
 
@@ -3286,43 +4984,48 @@ class PhaseController:
                                     if fb_td_agents and fb_td_agents[0] != verifier_ag:
                                         verifier_ag = fb_td_agents[0]
                                         td_node.assigned_agent = verifier_ag
-                                        td_tier = self._provider_consent_tier(verifier_ag, cfg)
-                                        ev_td_pkt = (
-                                            _strip_numeric_aggregates_from_tests(q_ev_records)
-                                            if td_tier == ConsentTier.BRIEF_ONLY.value
-                                            else q_ev_records
+                                        can_td_fb, _ = self.scheduler.can_dispatch_task(
+                                            td_node, state["resource_usage"], limits
                                         )
-                                        td_pkt = self._build_phase5_packet(
-                                            q_frozen,
-                                            "METHOD_VERIFIER",
-                                            rnd,
-                                            False,
-                                            competing_hypotheses=q_hyps,
-                                            registered_evidence=ev_td_pkt,
-                                            prior_round_statements=prior_statements,
-                                            test_design_only=True,
-                                        )
-                                        td_sha = sha256_text(td_pkt)
-                                        staging_tdfb = self.workspace.create_external_staging_dir(
-                                            prefix=f"eco_task_p5tdfb_{qid}_"
-                                        )
-                                        try:
-                                            fb_td_task = AgentTask(
-                                                task_id=td_tid,
-                                                agent_name=verifier_ag,
-                                                role="METHOD_VERIFIER",
-                                                phase=PhaseId.PHASE_5_DISCUSSION.value,
-                                                packet_text=td_pkt,
-                                                packet_sha256=td_sha,
-                                                staging_dir=staging_tdfb,
-                                                timeout_s=limits.agent_timeout_s,
-                                                question_id=qid,
-                                                metadata={"required_consent_tier": td_tier},
+                                        if can_td_fb:
+                                            td_tier = self._provider_consent_tier(verifier_ag, cfg)
+                                            ev_td_pkt = (
+                                                _strip_numeric_aggregates_from_tests(q_ev_td)
+                                                if td_tier == ConsentTier.BRIEF_ONLY.value
+                                                else q_ev_td
                                             )
-                                            res_td = self.registry.run_task(verifier_ag, fb_td_task)
-                                            self._record_agent_session(state, fb_td_task, res_td)
-                                        finally:
-                                            self.workspace.cleanup_staging_dir(staging_tdfb)
+                                            td_pkt = self._build_phase5_packet(
+                                                q_frozen,
+                                                "METHOD_VERIFIER",
+                                                rnd,
+                                                False,
+                                                competing_hypotheses=q_hyps,
+                                                registered_evidence=ev_td_pkt,
+                                                prior_round_statements=prior_statements,
+                                                test_design_only=True,
+                                            )
+                                            td_sha = sha256_text(td_pkt)
+                                            staging_tdfb = self.workspace.create_external_staging_dir(
+                                                prefix=f"eco_task_p5tdfb_{qid}_"
+                                            )
+                                            try:
+                                                fb_td_task = AgentTask(
+                                                    task_id=td_tid,
+                                                    agent_name=verifier_ag,
+                                                    role="METHOD_VERIFIER",
+                                                    phase=PhaseId.PHASE_5_DISCUSSION.value,
+                                                    packet_text=td_pkt,
+                                                    packet_sha256=td_sha,
+                                                    staging_dir=staging_tdfb,
+                                                    timeout_s=limits.agent_timeout_s,
+                                                    question_id=qid,
+                                                    metadata={"required_consent_tier": td_tier},
+                                                )
+                                                res_td = self._dispatch_agent_task(
+                                                    verifier_ag, fb_td_task, state=state, limits=limits
+                                                )
+                                            finally:
+                                                self.workspace.cleanup_staging_dir(staging_tdfb)
 
                                 if res_td.status == TaskStatus.AWAITING_HOST.value:
                                     self.scheduler.mark_awaiting_host(td_tid, state=state)
@@ -3336,7 +5039,17 @@ class PhaseController:
                                     )
                                 if res_td.succeeded and res_td.output_text:
                                     td_out_txt = res_td.output_text
-                                    turn_cache[td_tid] = {"packet_sha256": td_sha, "output_text": td_out_txt}
+                                    turn_cache[td_tid] = {
+                                        "agent": verifier_ag,
+                                        "reported_model": res_td.reported_model,
+                                        "transport": res_td.transport,
+                                        "raw_stdout_path": res_td.raw_stdout_path,
+                                        "raw_stdout_sha256": res_td.raw_stdout_sha256,
+                                        "output_sha256": sha256_text(td_out_txt),
+                                        "estimand_version": est_ver,
+                                        "packet_sha256": td_sha,
+                                        "output_text": td_out_txt,
+                                    }
                                     self._save_turn_cache("phase5_turn_cache.json", turn_cache)
                                     self.scheduler.mark_completed(td_tid, state=state)
                                 else:
@@ -3344,22 +5057,70 @@ class PhaseController:
 
                         if td_out_txt:
                             parsed_td = _try_extract_json_dict(td_out_txt)
+                            has_structured_design = False
                             if isinstance(parsed_td, dict):
                                 nc_cand = parsed_td.get("NEGATIVE_CONTROL") or parsed_td.get("negative_control")
+                                valid_nc_found = False
                                 if isinstance(nc_cand, dict):
-                                    pending_nc_dict = nc_cand
+                                    try:
+                                        nc_obj_chk = NegativeControlSpec.from_any(nc_cand, strict=True)
+                                        if (
+                                            nc_obj_chk.target_threat.strip()
+                                            and nc_obj_chk.unit_of_permutation_or_comparison.strip()
+                                            and nc_obj_chk.expected_bias_signature.strip()
+                                        ):
+                                            pending_nc_dict = nc_cand
+                                            valid_nc_found = True
+                                    except ValueError:
+                                        valid_nc_found = False
+                                elif isinstance(q.get("negative_control"), dict):
+                                    valid_nc_found = True
                                 dec_r = parsed_td.get("DECISION_RULE") or parsed_td.get("decision_rule")
-                                if dec_r:
-                                    pending_decision_rule = str(dec_r).strip()
+                                valid_dec_rule = False
+                                if dec_r and str(dec_r).strip():
+                                    dr_txt = str(dec_r).strip()
+                                    if re.search(
+                                        r"(?:[<=>]|\bp\b|\balpha\b|\bslope\b|\br\b|\bpermut\w*|\bcontrol\b|\bnull\b|\bmde\b|\beffect\b|\binterval\b|\bci\b)",
+                                        dr_txt,
+                                        re.IGNORECASE,
+                                    ):
+                                        pending_decision_rule = dr_txt
+                                        valid_dec_rule = True
+                                settle_txt = str(
+                                    parsed_td.get("test_that_would_settle_it")
+                                    or parsed_td.get("discriminating_test")
+                                    or q.get("mvt_and_negative_control")
+                                    or ""
+                                ).strip()
+                                has_wedge = bool(
+                                    str(
+                                        parsed_td.get("expected_observations")
+                                        or q.get("prediction_wedge")
+                                        or ""
+                                    ).strip()
+                                )
+                                has_structured_design = bool(
+                                    valid_nc_found and (valid_dec_rule or len(settle_txt) >= 16) and has_wedge
+                                )
                                 for b_key in ("table_name", "driver_col", "response_col", "target_level"):
                                     b_val = parsed_td.get(b_key) or parsed_td.get(b_key.upper())
                                     if isinstance(b_val, str) and b_val.strip():
                                         pending_binding[b_key] = b_val.strip()
-                            pending_mvt_text = td_out_txt.strip()[:400]
-                            structured_test_step_done = True
-                            cross_review_lines.append(
-                                f"- Mandatory test-design step (`{verifier_ag}`): {pending_mvt_text}"
+                            clean_mvt_summary = (
+                                (str(pending_decision_rule) if pending_decision_rule else settle_txt)
+                                if isinstance(parsed_td, dict) and (pending_decision_rule or settle_txt)
+                                else td_out_txt.strip()
                             )
+                            pending_mvt_text = clean_mvt_summary[:400]
+                            structured_test_step_done = has_structured_design
+                            cross_review_lines.append(
+                                f"- Mandatory test-design step (`{verifier_ag}`, structured={has_structured_design}): {pending_mvt_text}"
+                            )
+                    if run_test_turn and not structured_test_step_done:
+                        # C-P1-14: Mandatory settling test-design failure holds Phase 6 even if Phase 2 carried a pre-debate negative_control!
+                        q["test_design_incomplete"] = True
+                    elif structured_test_step_done:
+                        q.pop("test_design_incomplete", None)
                     break
 
             # N1: Write accumulated test design back onto q ONLY after qid's entire debate completes!
@@ -3380,12 +5141,17 @@ class PhaseController:
                         pos_map[p_name] = agent_primary_stance[p_name]
                     else:
                         pos_map[p_name] = "ABSENT"
-                disagreements = [d for d in disagreements if d.get("question_id") != qid]
+                disagreements = [
+                    d
+                    for d in disagreements
+                    if not (d.get("question_id") == qid and int(d.get("estimand_version", est_ver)) == est_ver)
+                ]
                 est_ref = q.get("estimand_id") or q.get("estimand") or qid
                 disagreements.append(
                     {
-                        "disagreement_id": f"DIS_{qid}",
+                        "disagreement_id": f"DIS_{qid}_V{est_ver}",
                         "question_id": qid,
+                        "estimand_version": est_ver,
                         "topic": f"Identifiability and competing mechanism wedge on {est_ref}",
                         "agent_positions": pos_map,
                         "settling_test_id": f"TST_{qid}_01",
@@ -3396,7 +5162,10 @@ class PhaseController:
 
         state["unresolved_disagreements"] = disagreements
         base_disc = self.workspace.workspace_root / "04_SCIENTIFIC_DISCUSSION"
-        atomic_write_bytes(base_disc / "CROSS_REVIEW.md", ("\n".join(cross_review_lines) + "\n").encode("utf-8"))
+        atomic_write_bytes(
+            base_disc / "CROSS_REVIEW.md",
+            _scrub_utf8_surrogates("\n".join(cross_review_lines) + "\n").encode("utf-8"),
+        )
         atomic_write_bytes(
             base_disc / "DISAGREEMENTS.md",
             self._render_disagreements_md(disagreements).encode("utf-8"),
@@ -3480,6 +5249,8 @@ class PhaseController:
         logical_defect: Any,
         last_seen_revision: int,
         question_id: str | None = None,
+        project_id: str | None = None,
+        estimand_version: int | None = None,
     ) -> bool:
         sg = _try_import_safeguards()
         if sg is not None and hasattr(sg, "validate_stance_shift"):
@@ -3488,10 +5259,18 @@ class PhaseController:
                     "evidence_id": ev.get("record_id") or ev.get("claim_id"),
                     "revision": ev.get("ledger_seq", idx + 1),
                     "question_id": ev.get("question_id"),
+                    "estimand_version": ev.get("estimand_version"),
                 }
                 for idx, ev in enumerate(self.ledgers.read_all("evidence"))
+                if (not project_id or not ev.get("project_id") or str(ev.get("project_id")) == str(project_id))
+                and (
+                    estimand_version is None
+                    or (ev.get("estimand_version") is None and int(estimand_version) == 1)
+                    or int(ev.get("estimand_version") or -1) == int(estimand_version)
+                )
             ]
-            res = sg.validate_stance_shift(
+            res = _call_flexible(
+                sg.validate_stance_shift,
                 position_before,
                 position_after,
                 cited_evidence_ids=new_evidence_ids,
@@ -3499,14 +5278,11 @@ class PhaseController:
                 last_seen_revision=last_seen_revision,
                 logical_defect=logical_defect,
                 question_id=question_id,
+                target_estimand_version=estimand_version,
             )
             if isinstance(res, dict) and "accepted" in res:
                 return bool(res["accepted"])
-        if isinstance(logical_defect, dict):
-            has_def = bool(str(logical_defect.get("contradicted_premise") or logical_defect.get("explanation") or "").strip())
-        else:
-            has_def = bool(logical_defect and len(str(logical_defect).strip()) >= 4)
-        return bool(has_def)
+        return False
 
     def _check_early_stop_with_test_step(
         self,
@@ -3566,7 +5342,8 @@ class PhaseController:
         ]
         blocked_qids = self._questions_blocked_on_pi(state)
         runner = self._get_pilot_runner()
-        allow_exec = bool(cfg.get("allow_pilot_execution", False))
+        # R4-NEW-P1-01: Require strict boolean True (never treat string 'false'/'no'/'0' as authorization!)
+        allow_exec = cfg.get("allow_pilot_execution") is True
 
         plan_lines = ["# Phase 6 Minimum Viable Pilot Test Plan (15-Field Contract — D34/D35)", ""]
         auto_pilot_cap = max(1, int(limits.max_pilot_tests * limits.exploration_freeze_fraction))
@@ -3590,29 +5367,27 @@ class PhaseController:
                 )
                 continue
 
-            prior_q_tests = self.ledgers.get_family_tests(qid)
-            next_t_num = len(prior_q_tests) + 1
+            # Claude R5-1: Filter parent lineage to current project_id while numbering globally so test_ids never collide!
+            prior_q_tests = self.ledgers.get_family_tests(qid, project_id=state.get("project_id"))
+            next_t_num = len(self.ledgers.get_family_tests(qid)) + 1
             test_id = f"TST_{qid}_{next_t_num:02d}"
             parent_tid = str(prior_q_tests[-1].get("test_id")) if prior_q_tests else None
 
             raw_nc = q.get("negative_control")
             nc_spec: NegativeControlSpec | None = None
-            if isinstance(raw_nc, dict):
-                t_thr = str(raw_nc.get("target_threat") or "").strip()
-                u_perm = str(
-                    raw_nc.get("unit_of_permutation_or_comparison")
-                    or raw_nc.get("unit")
-                    or ""
-                ).strip()
-                e_sig = str(raw_nc.get("expected_bias_signature") or "").strip()
-                if t_thr and u_perm and e_sig:
-                    nc_spec = NegativeControlSpec(
-                        target_threat=t_thr,
-                        unit_of_permutation_or_comparison=u_perm,
-                        expected_bias_signature=e_sig,
-                    )
-            if nc_spec is None:
-                # A-P1-20: Never invent a negative control in the coordinator; mark SPEC_INCOMPLETE
+            if raw_nc is not None:
+                try:
+                    cand_nc = NegativeControlSpec.from_any(raw_nc, strict=True)
+                    if (
+                        cand_nc.target_threat.strip()
+                        and cand_nc.unit_of_permutation_or_comparison.strip()
+                        and cand_nc.expected_bias_signature.strip()
+                    ):
+                        nc_spec = cand_nc
+                except ValueError:
+                    nc_spec = None
+            if nc_spec is None or q.get("test_design_incomplete") is True:
+                # A-P1-20 & C-P1-16 & C-P1-17: Never invent unstructured negative controls; mark SPEC_INCOMPLETE
                 q["pilot_screening_status"] = "SPEC_INCOMPLETE"
                 plan_lines.extend(
                     [
@@ -3623,34 +5398,78 @@ class PhaseController:
                 )
                 continue
 
+            # C-P1-17 & C-P1-20: Require agent-authored prediction_wedge and decision_rule/MVT (never invent coordinator commitments!)
+            cur_est_ver = int(q.get("estimand_version", 1))
+            raw_wedge = str(q.get("prediction_wedge") or "").strip()
+            raw_agent_rule = str(q.get("phase5_decision_rule") or q.get("mvt_and_negative_control") or "").strip()
+            if not raw_wedge or not raw_agent_rule:
+                q["pilot_screening_status"] = "SPEC_INCOMPLETE"
+                plan_lines.extend(
+                    [
+                        f"## `{qid}` — Skipped (`SPEC_INCOMPLETE`)",
+                        "- Candidate lacks agent-authored `prediction_wedge` or `decision_rule` / `minimum_viable_test` commitment (C-P1-17).",
+                        "",
+                    ]
+                )
+                continue
+
+            q_hyps_ver = [
+                h
+                for h in state.get("active_hypotheses", [])
+                if h.get("question_id") == qid and int(h.get("estimand_version", 1)) == cur_est_ver
+            ]
+            competing_stmts = [str(h["statement"]).strip() for h in q_hyps_ver if str(h.get("statement") or "").strip()]
+            if not competing_stmts:
+                q["pilot_screening_status"] = "SPEC_INCOMPLETE"
+                plan_lines.extend(
+                    [
+                        f"## `{qid}` — Skipped (`SPEC_INCOMPLETE`)",
+                        f"- Candidate lacks version-matched competing hypotheses for estimand_version={cur_est_ver} (C-P1-20).",
+                        "",
+                    ]
+                )
+                continue
+
             hyp_text = str(q.get("mechanism_summary") or q.get("question_text") or est_text).strip()
-            exp_obs = str(q.get("prediction_wedge") or f"Contrast on {est_text}").strip()
-            dec_rule = str(
-                q.get("phase5_decision_rule")
-                or q.get("mvt_and_negative_control")
-                or "Focal wedge exceeds unit-permuted negative control without algebraic circularity"
-            ).strip()
+            h0_stmt_obs = next(
+                (str(h["statement"]).strip() for h in q_hyps_ver if str(h.get("kind") or "").startswith("H0")),
+                competing_stmts[0],
+            )
+            exp_obs_map: dict[str, str] = {
+                "H0": f"Null/baseline ({h0_stmt_obs}): {nc_spec.expected_bias_signature}",
+                "H1_focal": raw_wedge,
+            }
 
             est_id_val = q.get("estimand_id") or f"EST_{qid}"
+            raw_stop_cond = str(q.get("stop_condition") or "").strip()
+            raw_mde_val = str(q.get("null_value_mde") or "").strip()
+            if raw_stop_cond:
+                eff_stop_cond = raw_stop_cond
+            elif raw_mde_val:
+                eff_stop_cond = (
+                    f"Stop or classify as informative null under MDE bound ({raw_mde_val}), "
+                    f"or refute if {nc_spec.unit_of_permutation_or_comparison} negative control reproduces focal wedge"
+                )
+            else:
+                eff_stop_cond = (
+                    f"Refute if {nc_spec.unit_of_permutation_or_comparison} negative control reproduces focal wedge"
+                )
             spec = PilotTestSpec(
                 test_id=test_id,
                 question_id=qid,
                 hypothesis=hyp_text,
-                competing_explanations=[
-                    h["statement"] for h in state.get("active_hypotheses", []) if h.get("question_id") == qid
-                ]
-                or ["H0: structural or sampling baseline"],
-                expected_observations=exp_obs,
-                primary_metric=f"Natural-unit contrast on {est_id_val}",
+                competing_explanations=competing_stmts,
+                expected_observations=exp_obs_map,
+                primary_metric=str(q.get("primary_metric") or f"Natural-unit contrast on {est_id_val}"),
                 data_requirements=["discovery_partition_tables"],
                 negative_control=nc_spec,
                 validation_design=f"Discovery-only screening holding out locked validation units ({unit_name})",
                 resource_cost="<=60s CPU pure stdlib Python",
-                stop_condition="Refute or reframe if unit-permuted null reproduces focal contrast or variance collapses",
+                stop_condition=eff_stop_cond,
                 parent_test_id=parent_tid,
                 partition="discovery",
-                estimand_version=int(q.get("estimand_version", 1)),
-                decision_rule=dec_rule,
+                estimand_version=cur_est_ver,
+                decision_rule=raw_agent_rule,
             )
 
             spec_ok, spec_errs = self._validate_pilot_spec_15(spec, study_independent_unit=unit_name)
@@ -3665,20 +5484,63 @@ class PhaseController:
                 )
                 continue
 
+            has_explicit_col_claim = bool(
+                str(q.get("driver_col") or "").strip()
+                or str(q.get("response_col") or "").strip()
+                or str(q.get("target_level") or "").strip()
+            )
             pilot_binding = self._resolve_discovery_pilot_binding(q, unit_name)
-            tests_run += 1
-            if runner is not None:
-                outcome_label = self._invoke_pilot_runner(
-                    runner,
-                    spec,
-                    state,
-                    allow_exec,
-                    limits.pilot_timeout_s,
-                    study_independent_unit=unit_name,
-                    pilot_binding=pilot_binding,
+            # C-P0-12: Hold contradictory explicit bindings or unresolved executable bindings BEFORE invoking runner.run_pilot!
+            if not pilot_binding and (has_explicit_col_claim or allow_exec):
+                q["pilot_screening_status"] = "INVALID_PILOT_SPEC" if has_explicit_col_claim else "AMBIGUOUS_PILOT_BINDING"
+                plan_lines.extend(
+                    [
+                        f"## `{test_id}` (`{qid}`) — Held (`{q['pilot_screening_status']}`)",
+                        "- Declared estimand and table/driver/response/analysis-level binding could not be uniquely & consistently verified (C-P0-12).",
+                        "",
+                    ]
                 )
-            else:
-                outcome_label = self._fallback_record_pilot(spec, state)
+                continue
+            p6_dag_tid = f"P6_{test_id}"
+            self.scheduler.add_node(
+                DAGNode(
+                    task_id=p6_dag_tid,
+                    phase=PhaseId.PHASE_6_PILOT.value,
+                    task_type="DISCOVERY_PILOT",
+                    question_id=qid,
+                )
+            )
+            self.scheduler.mark_running(p6_dag_tid, state=state)
+            try:
+                if runner is not None:
+                    outcome_label = self._invoke_pilot_runner(
+                        runner,
+                        spec,
+                        state,
+                        allow_exec,
+                        limits.pilot_timeout_s,
+                        study_independent_unit=unit_name,
+                        pilot_binding=pilot_binding,
+                    )
+                else:
+                    outcome_label = self._fallback_record_pilot(spec, state)
+                self.scheduler.mark_completed(p6_dag_tid, state=state)
+            except StateInvariantError:
+                self.scheduler.mark_failed(p6_dag_tid, "STATE_INVARIANT_ERROR", state=state)
+                raise
+            except (ValueError, OrchestrationError) as exc:
+                # R3-2: Record rejected pilot specification cleanly rather than crashing Phase 6
+                self.scheduler.mark_failed(p6_dag_tid, f"INVALID_PILOT_SPEC: {exc}", state=state)
+                q["pilot_screening_status"] = "INVALID_PILOT_SPEC"
+                plan_lines.extend(
+                    [
+                        f"## `{test_id}` (`{qid}`) — Rejected (`INVALID_PILOT_SPEC`)",
+                        f"- Runner validation error: {exc}",
+                        "",
+                    ]
+                )
+                continue
+            tests_run += 1
 
             # D36: Phase 6 max label is strictly SURVIVED_PILOT_SCREENING (never CONFIRMED!)
             if outcome_label in {"CONFIRMED", "CONFIRMED_WITHIN_SCOPE"}:
@@ -3686,12 +5548,25 @@ class PhaseController:
 
             q["pilot_screening_status"] = outcome_label
             q["pilot_estimand_version"] = int(q.get("estimand_version", 1))
+            spec_full = spec.to_dict()
+            was_executed = allow_exec and outcome_label not in {"EMITTED_UNEXECUTED", "PLANNED"}
+            has_prior_decomp = any(
+                "decomp" in str(pt.get("summary") or pt.get("test_id") or "").lower()
+                for pt in prior_q_tests
+            )
+            decomp_stage_lbl = (
+                "COMPLETED_IN_PRIOR_TEST"
+                if has_prior_decomp
+                else ("TARGET_LEVEL_BOUND_FOR_PILOT" if pilot_binding.get("target_level") else "NOT_SEPARATELY_EXECUTED")
+            )
+            nc_stage_lbl = "EXECUTED_WITH_PILOT" if was_executed else "SPECIFIED_UNEXECUTED"
+            mvt_stage_lbl = "EXECUTED" if was_executed else "PLANNED_UNEXECUTED"
             plan_lines.extend(
                 [
                     f"## `{test_id}` (`{qid}`, `estimand_version={spec.estimand_version}`)",
-                    f"- **Partition**: `{spec.partition}` | **Outcome Label**: `{outcome_label}`",
-                    f"- **Negative Control Unit**: `{nc_spec.unit_of_permutation_or_comparison}`",
-                    f"- **Decision Rule**: {spec.decision_rule}",
+                    f"- **Outcome Label**: `{outcome_label}` | **Bound Columns**: `{pilot_binding}`",
+                    f"- **D34 Ordered Stage Prerequisites**: `1_algebraic_closure=CHECKED_IN_PHASE1`, `2_physical_decomposition={decomp_stage_lbl}`, `3_unit_permutation_null={nc_stage_lbl}`, `4_discovery_mvt={mvt_stage_lbl}`",
+                    *[f"- **{fk}**: `{fv}`" for fk, fv in spec_full.items()],
                     "",
                 ]
             )
@@ -3731,23 +5606,24 @@ class PhaseController:
         study_independent_unit: str | None = None,
     ) -> tuple[bool, list[str]]:
         sg = _try_import_safeguards()
-        if sg is not None and hasattr(sg, "validate_pilot_spec_15"):
-            res = sg.validate_pilot_spec_15(
-                spec,
-                study_independent_unit=study_independent_unit,
-                phase=6,
-                decision_f_approved=False,
-            )
-            if isinstance(res, tuple) and len(res) >= 2:
-                return bool(res[0]), list(res[1])
-        return True, []
+        if sg is None or not hasattr(sg, "validate_pilot_spec_15"):
+            return False, ["Safeguards module validate_pilot_spec_15 is unavailable (fail-closed per C-P1-17)."]
+        res = sg.validate_pilot_spec_15(
+            spec,
+            study_independent_unit=study_independent_unit,
+            phase=6,
+            decision_f_approved=False,
+        )
+        if isinstance(res, tuple) and len(res) >= 2:
+            return bool(res[0]), list(res[1])
+        return False, ["Invalid return payload from validate_pilot_spec_15."]
 
     def _resolve_discovery_pilot_binding(
         self,
         q: dict[str, Any],
         unit_name: str,
     ) -> dict[str, str]:
-        """Resolve explicit discovery column/level bindings when uniquely determined by q + schema (R2-P0-4)."""
+        """Resolve explicit discovery column/level bindings when uniquely determined by q + schema (R2-P0-4, C-P0-12)."""
         table_name = str(q.get("table_name") or "").strip()
         driver_col = str(q.get("driver_col") or "").strip()
         response_col = str(q.get("response_col") or "").strip()
@@ -3758,22 +5634,26 @@ class PhaseController:
             for k in ("estimand", "question_text", "question", "title", "prediction_wedge", "mvt_and_negative_control")
         ).lower()
 
-        if target_level not in {"within_unit", "between_unit"}:
-            if "within-" in q_prose or "within " in q_prose:
+        # C-P0-12: Strip subordinate conditioning clauses ('adjusted for within-site...', 'controlling for...') before level inference
+        focal_level_text = re.sub(
+            r"(?:,\s*|\s+)(?:adjusted|adjusting|controlling|controlled|conditioned|conditioning|accounting|stratified)\s+for\b[^.;]*",
+            " ",
+            f"{q.get('estimand', '')} {q.get('question_text', '')} {q.get('question', '')}".lower(),
+        )
+        inferred_within = bool(re.search(r"\bwithin[\s\-]", focal_level_text))
+        inferred_between = bool(re.search(r"\b(?:between|across)[\s\-]", focal_level_text))
+        if target_level in {"within_unit", "between_unit"}:
+            if target_level == "between_unit" and inferred_within and not inferred_between:
+                return {}
+            if target_level == "within_unit" and inferred_between and not inferred_within:
+                return {}
+        else:
+            if inferred_within and not inferred_between:
                 target_level = "within_unit"
-            elif "between-" in q_prose or "between " in q_prose or "across " in q_prose:
+            elif inferred_between and not inferred_within:
                 target_level = "between_unit"
             else:
                 target_level = ""
-
-        if table_name and driver_col and response_col and target_level:
-            return {
-                "table_name": table_name,
-                "unit_column": unit_name,
-                "driver_col": driver_col,
-                "response_col": response_col,
-                "target_level": target_level,
-            }
 
         disc_dir = self.workspace.workspace_root / "_internal" / "partitions" / "discovery"
         search_root = disc_dir if disc_dir.is_dir() else self.workspace.data_dir
@@ -3796,6 +5676,7 @@ class PhaseController:
             has_unit = any(
                 h.lower() == u_low
                 or h.lower() == f"{u_low}_id"
+                or h.lower() == f"{u_low}_code"
                 or h.lower().rstrip("s") == u_low.rstrip("s")
                 for h in headers
             )
@@ -3826,22 +5707,26 @@ class PhaseController:
         if not table_name or not chosen_headers:
             return {}
 
+        header_by_low = {h.lower(): h for h in chosen_headers}
         id_skip = {
             u_low,
-            "id",
+            *_OBSERVATION_ID_BLACKLIST,
             "plot_id",
+            "plot_code",
             "site_id",
+            "site_code",
             "block_id",
+            "block_code",
             "unit_id",
+            "unit_code",
             "station_id",
+            "station_code",
             "watershed_id",
+            "watershed_code",
             "catchment_id",
-            "sample_id",
-            "row_id",
-            "record_id",
+            "catchment_code",
             "rep",
             "replicate",
-            "index",
             "year",
             "month",
             "day",
@@ -3852,32 +5737,49 @@ class PhaseController:
         meas_cols = [
             h
             for h in chosen_headers
-            if h.lower() not in id_skip and not h.lower().endswith("_id") and not h.lower().startswith("id_")
+            if h.lower() not in id_skip
+            and not h.lower().endswith(("_id", "_code"))
+            and not h.lower().startswith("id_")
         ]
-        if len(meas_cols) < 2:
-            return {}
 
-        unit_suffix_noise = {"degc", "mg", "kg", "ha", "yr", "m2", "cm", "mm", "pct", "val", "num"}
+        unit_suffix_noise = {"degc", "mg", "kg", "ha", "yr", "m2", "cm", "mm", "pct", "val", "num", "umol", "mmol"}
         concept_synonyms: dict[str, tuple[str, ...]] = {
             "tair": ("warming", "temperature", "air temperature", "thermal"),
             "temp": ("warming", "temperature", "thermal"),
             "soil_temp": ("warming", "temperature", "soil temperature"),
             "resp": ("respiration", "efflux", "co2"),
             "no3": ("nitrate", "leaching"),
+            "nitrate": ("no3", "leaching"),
             "nh4": ("ammonium",),
             "swc": ("moisture", "drought", "water"),
             "moist": ("moisture", "drought"),
             "biom": ("biomass", "growth", "production"),
             "flux": ("flux", "respiration", "exchange"),
         }
+        treatment_forcing_words_re = re.compile(
+            r"\b(?:warming|heating|cooling|drought|irrigation|watering|fertiliz\w*|grazing|mowing|"
+            r"clipping|thinning|burning|shading|liming|acidification|addition|enrichment|treatment)\b"
+        )
+
+        def _strip_clause_tail(seg: str) -> str:
+            cleaned = re.sub(
+                r"^(?:within|between|across)[\s\-]+[a-z0-9_]+\s+",
+                "",
+                seg.strip(),
+            )
+            return re.sub(
+                r"(?:,\s*|\s+)(?:within|between|across|among|adjusted|adjusting|controlling|controlled|conditioned)\b.*$",
+                " ",
+                cleaned,
+            ).strip()
 
         def _col_matches_text(col: str, text_seg: str) -> bool:
             cl = col.lower()
-            if cl in text_seg:
+            if re.search(rf"(?<![a-z0-9_]){re.escape(cl)}(?![a-z0-9_])", text_seg):
                 return True
             parts = [p for p in re.split(r"[^a-z0-9]+", cl) if len(p) >= 3 and p not in unit_suffix_noise]
             for pt in parts:
-                if pt in text_seg:
+                if re.search(rf"\b{re.escape(pt)}\b", text_seg):
                     return True
                 for syn in concept_synonyms.get(pt, ()):
                     if syn in text_seg:
@@ -3887,46 +5789,125 @@ class PhaseController:
                     return True
             return False
 
+        def _infer_directional_cols_from_stmt(stmt: str) -> tuple[str, str]:
+            if len(meas_cols) < 2 or not stmt.strip():
+                return "", ""
+            # Pattern 0 (C-P0-12): Wilkinson/R formula or structural equation "<Y> ~ <X>" or "<Y> = f(<X>)" (Y on LHS, X on RHS!)
+            m_tilde = re.search(r"([^;,.~=]+?)\s*~\s*([^;,.?]+)", stmt)
+            if m_tilde:
+                y_seg = _strip_clause_tail(m_tilde.group(1))
+                x_seg = _strip_clause_tail(m_tilde.group(2))
+                y_hits = [c for c in meas_cols if _col_matches_text(c, y_seg)]
+                x_hits = [c for c in meas_cols if _col_matches_text(c, x_seg) and c not in y_hits]
+                if len(y_hits) == 1 and len(x_hits) == 1:
+                    return x_hits[0], y_hits[0]
+
+            m_eq_fn = re.search(r"([^;,.~=]+?)\s*=\s*(?:f\s*\(|b0\s*\+|beta0\s*\+|alpha\s*\+)([^;,.?]+)", stmt)
+            if m_eq_fn:
+                y_seg = _strip_clause_tail(m_eq_fn.group(1))
+                x_seg = _strip_clause_tail(m_eq_fn.group(2))
+                y_hits = [c for c in meas_cols if _col_matches_text(c, y_seg)]
+                x_hits = [c for c in meas_cols if _col_matches_text(c, x_seg) and c not in y_hits]
+                if len(y_hits) == 1 and len(x_hits) == 1:
+                    return x_hits[0], y_hits[0]
+
+            # Pattern 1 (C-P0-12): "<regression|slope|dependence|response|gradient|model|fit> of <Y> on/against/vs <X>" (Y first, X second!)
+            m_y_on_x = re.search(
+                r"\b(?:regression|slope|gradient|dependence|response|sensitivity|elasticity|model|fit)\s+of\s+(.+?)\s+(?:on|against|versus|vs\.?)\s+([^;,.]+)",
+                stmt,
+            )
+            if m_y_on_x:
+                y_seg = _strip_clause_tail(m_y_on_x.group(1))
+                x_seg = _strip_clause_tail(m_y_on_x.group(2))
+                y_hits = [c for c in meas_cols if _col_matches_text(c, y_seg)]
+                x_hits = [c for c in meas_cols if _col_matches_text(c, x_seg) and c not in y_hits]
+                if len(y_hits) == 1 and len(x_hits) == 1:
+                    return x_hits[0], y_hits[0]
+
+            # Pattern 2 (C-P0-12): "<effect|impact|influence|forcing|control|contribution> of <X> on <Y>" (X first, Y second!)
+            m_x_on_y = re.search(
+                r"\b(?:effect|impact|influence|forcing|control|role|contribution)s?\s+of\s+(.+?)\s+(?:on|upon|over)\s+([^;,.]+)",
+                stmt,
+            )
+            if m_x_on_y:
+                x_seg = _strip_clause_tail(m_x_on_y.group(1))
+                y_seg = _strip_clause_tail(m_x_on_y.group(2))
+                x_hits = [c for c in meas_cols if _col_matches_text(c, x_seg)]
+                y_hits = [c for c in meas_cols if _col_matches_text(c, y_seg) and c not in x_hits]
+                if len(x_hits) == 1 and len(y_hits) == 1:
+                    return x_hits[0], y_hits[0]
+
+            # Pattern 2b (C-P0-12): "<A> slope [b_...] on/against/vs <B>":
+            # In standard regression notation ('respiration slope b_B on temperature'), <A> is Y (response) and <B> is X (driver),
+            # EXCEPT when <A> explicitly names a manipulation/forcing ('warming slope b_W on soil respiration' -> X=warming, Y=respiration).
+            m_noun_slope = re.search(
+                r"\b([^;,.]+?)\s+slope(?:\s+b_[a-z0-9_]+)?\s+(?:on|against|versus|vs\.?)\s+([^;,.?]+)",
+                stmt,
+            )
+            if m_noun_slope:
+                seg_a = _strip_clause_tail(m_noun_slope.group(1))
+                seg_b = _strip_clause_tail(m_noun_slope.group(2))
+                a_hits = [c for c in meas_cols if _col_matches_text(c, seg_a)]
+                b_hits = [c for c in meas_cols if _col_matches_text(c, seg_b) and c not in a_hits]
+                if len(a_hits) == 1 and len(b_hits) == 1:
+                    if treatment_forcing_words_re.search(seg_a) and not treatment_forcing_words_re.search(seg_b):
+                        return a_hits[0], b_hits[0]
+                    return b_hits[0], a_hits[0]
+
+            # Pattern 3 (C-P0-12): "does/how <X> <directional_verb> <Y>" or "<X> effect/impact on <Y>"
+            m_verb = re.search(
+                r"\b(?:does|do|whether|how)?\s*([^;,.]+?)\s+"
+                r"(?:increase|increases|decrease|decreases|shift|shifts|alter|alters|drive|drives|affect|affects|"
+                r"change|changes|reduce|reduces|enhance|enhances|suppress|suppresses|covary\s+with|"
+                r"(?:effect|impact|influence)\s+on)\s+([^;,?]+)",
+                stmt,
+            )
+            if m_verb:
+                x_seg = _strip_clause_tail(m_verb.group(1))
+                y_seg = _strip_clause_tail(m_verb.group(2))
+                x_hits = [c for c in meas_cols if _col_matches_text(c, x_seg)]
+                y_hits = [c for c in meas_cols if _col_matches_text(c, y_seg) and c not in x_hits]
+                if len(x_hits) == 1 and len(y_hits) == 1:
+                    return x_hits[0], y_hits[0]
+            return "", ""
+
         est_low = str(q.get("estimand") or "").lower()
-        if not (driver_col and response_col):
-            # Case 1: "slope of <Y> on <X>"
-            m_of_on = re.search(r"slope\s+of\s+(.+?)\s+on\s+(.+)", est_low)
-            if m_of_on:
-                y_seg, x_seg = m_of_on.group(1), m_of_on.group(2)
-                y_hits = [c for c in meas_cols if _col_matches_text(c, y_seg)]
-                x_hits = [c for c in meas_cols if _col_matches_text(c, x_seg) and c not in y_hits]
-                if len(y_hits) == 1 and len(x_hits) == 1:
-                    response_col, driver_col = y_hits[0], x_hits[0]
+        q_low = str(q.get("question_text") or q.get("question") or "").lower()
+        est_only_d, est_only_r = _infer_directional_cols_from_stmt(est_low)
 
-        if not (driver_col and response_col):
-            # Case 2: "<X> slope ... on <Y>" or "does <X> shift/alter/increase <Y>"
-            m_on = re.search(r"\bon\s+([a-z0-9_\-\s]+)", est_low)
-            if m_on:
-                y_seg = m_on.group(1)
-                x_seg = est_low[: m_on.start()] + " " + str(q.get("question_text") or q.get("question") or "").lower()
-                y_hits = [c for c in meas_cols if _col_matches_text(c, y_seg)]
-                x_hits = [c for c in meas_cols if _col_matches_text(c, x_seg) and c not in y_hits]
-                if len(y_hits) == 1 and len(x_hits) == 1:
-                    response_col, driver_col = y_hits[0], x_hits[0]
-                elif len(y_hits) == 1 and len(meas_cols) == 2:
-                    other = [c for c in meas_cols if c != y_hits[0]][0]
-                    if _col_matches_text(other, q_prose):
-                        response_col, driver_col = y_hits[0], other
+        # C-P0-12: Verify explicit bindings against BOTH actual discovery schema headers AND declared estimand direction!
+        if driver_col or response_col:
+            if not (driver_col and response_col):
+                return {}
+            d_match = header_by_low.get(driver_col.lower())
+            r_match = header_by_low.get(response_col.lower())
+            if not d_match or not r_match or d_match == r_match or not target_level:
+                return {}
+            if est_only_d and est_only_r and (d_match != est_only_d or r_match != est_only_r):
+                return {}
+            est_and_q_d, est_and_q_r = _infer_directional_cols_from_stmt(f"{est_low} ; {q_low}")
+            if est_and_q_d and est_and_q_r and (d_match != est_and_q_d or r_match != est_and_q_r):
+                return {}
+            mentioned_meas = [c for c in meas_cols if _col_matches_text(c, f"{est_low} {q_low}")]
+            if len(mentioned_meas) >= 2 and (d_match not in mentioned_meas or r_match not in mentioned_meas):
+                return {}
+            return {
+                "table_name": table_name,
+                "unit_column": unit_name,
+                "driver_col": d_match,
+                "response_col": r_match,
+                "target_level": target_level,
+            }
 
-        if not (driver_col and response_col) and len(meas_cols) == 2:
-            c0_hit = _col_matches_text(meas_cols[0], q_prose)
-            c1_hit = _col_matches_text(meas_cols[1], q_prose)
-            if c0_hit and c1_hit:
-                pos0 = min(
-                    (q_prose.find(tok) for tok in re.split(r"[^a-z0-9]+", meas_cols[0].lower()) if len(tok) >= 3 and tok in q_prose),
-                    default=0,
-                )
-                pos1 = min(
-                    (q_prose.find(tok) for tok in re.split(r"[^a-z0-9]+", meas_cols[1].lower()) if len(tok) >= 3 and tok in q_prose),
-                    default=1,
-                )
-                driver_col, response_col = (meas_cols[0], meas_cols[1]) if pos0 <= pos1 else (meas_cols[1], meas_cols[0])
+        if len(meas_cols) < 2:
+            return {}
 
+        if est_only_d and est_only_r:
+            driver_col, response_col = est_only_d, est_only_r
+        else:
+            driver_col, response_col = _infer_directional_cols_from_stmt(f"{est_low} ; {q_low}")
+
+        # C-P0-12: Fail closed if directional syntax cannot uniquely resolve driver vs response (never guess by word position!)
         if not (table_name and driver_col and response_col and target_level) or driver_col == response_col:
             return {}
         return {
@@ -4008,9 +5989,191 @@ class PhaseController:
             plan_revision=rev,
             run_revision=rev,
             decision_result=None,
+            spec_snapshot=spec.to_dict(),
             summary=f"Planned discovery screening pilot for {spec.question_id} (unexecuted).",
+            project_id=state.get("project_id"),
         )
         return label
+
+    @staticmethod
+    def _estimand_spec_digest(q: dict[str, Any]) -> str:
+        """Math- and SI-preserving digest of (independent_unit, estimand, prediction_wedge) with SPARK/incomplete-spec identity guard (R3-NEW-P0-01, R6-1)."""
+        u_m = _norm_math_spec(q.get("independent_unit", ""))
+        e_m = _norm_math_spec(q.get("estimand", ""))
+        w_m = _norm_math_spec(q.get("prediction_wedge", ""))
+        incomplete_tokens = {"", "-", "unknown", "none", "null", "n/a", "na", "tbd", "not specified"}
+        if any(v in incomplete_tokens for v in (u_m, e_m, w_m)):
+            t_m = _norm_math_spec(q.get("title", ""))
+            qt_m = _norm_math_spec(q.get("question_text") or q.get("question") or "")
+            sid_m = ",".join(sorted(str(s) for s in (q.get("source_idea_ids") or []) if s))
+            qid_fb = _norm_math_spec(q.get("question_id", ""))
+            identity_tail = f"{t_m}||{qt_m}||{sid_m}" if (t_m or qt_m or sid_m) else qid_fb
+            return sha256_text(f"incomplete::{u_m}||{e_m}||{w_m}||{identity_tail}")[:24]
+        return sha256_text(f"{u_m}||{e_m}||{w_m}")[:24]
+
+    @classmethod
+    def _estimand_fatal_fingerprint(
+        cls,
+        q: dict[str, Any],
+        est_ver: int,
+        *,
+        project_id: str | None = None,
+    ) -> str:
+        """Bind durable fatal findings to project, question, estimand, prediction_wedge, math operators, & version (R3-NEW-P0-01)."""
+        pid_s = str(project_id or q.get("project_id") or "").strip()
+        qid_s = str(q.get("question_id") or "").strip()
+        spec_d = cls._estimand_spec_digest(q)
+        return f"{pid_s}::{qid_s}::v{int(est_ver)}::{spec_d}"
+
+    @classmethod
+    def _estimand_lineage_fatal_key(
+        cls,
+        q: dict[str, Any],
+        est_ver: int,
+        *,
+        project_id: str | None = None,
+    ) -> str:
+        """Exact specification lineage key used across Phase 3 reconsolidation renumbering (NEW-P0-01, R3-NEW-P0-01)."""
+        pid_s = str(project_id or q.get("project_id") or "").strip()
+        spec_d = cls._estimand_spec_digest(q)
+        return f"{pid_s}::spec::v{int(est_ver)}::{spec_d}"
+
+    def _load_journal_proven_fatals(
+        self,
+        *,
+        project_id: str | None,
+    ) -> dict[str, dict[str, dict[str, Any]]]:
+        """Load durable PROVEN_FATAL_CHECK records from journal.jsonl keyed by question + exact spec fingerprint (NEW-P0-01, R3-NEW-P0-01)."""
+        by_fp: dict[str, dict[str, dict[str, Any]]] = {}
+        cur_pid = str(project_id or "").strip()
+        for jrn in self.ledgers.read_all("journal"):
+            if jrn.get("event_type") != "PROVEN_FATAL_CHECK":
+                continue
+            pld = jrn.get("payload")
+            if not isinstance(pld, dict):
+                continue
+            rec_pid = str(pld.get("project_id") or "").strip()
+            if cur_pid and rec_pid and rec_pid != cur_pid:
+                continue
+            fp_k = str(pld.get("estimand_fingerprint") or "").strip()
+            lin_k = str(pld.get("lineage_spec_key") or "").strip()
+            chk_k = str(pld.get("check_key") or "").strip()
+            chk_rec = pld.get("check_record")
+            if fp_k and chk_k and isinstance(chk_rec, dict):
+                by_fp.setdefault(fp_k, {})[chk_k] = dict(chk_rec)
+                if lin_k:
+                    by_fp.setdefault(lin_k, {})[chk_k] = dict(chk_rec)
+        return by_fp
+
+    def _rehydrate_durable_question_history(
+        self,
+        state: dict[str, Any],
+        new_questions: list[dict[str, Any]],
+        *,
+        prev_questions: list[dict[str, Any]] | None = None,
+        prev_hypotheses: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Preserve revised estimand_version/definition, adopted v2+ hypotheses, and exact-spec proven_fatal_checks across Phase 3 reconsolidation (NEW-P0-01, R3-NEW-P0-01, R6-2)."""
+        cur_pid = str(state.get("project_id") or "").strip() or None
+        prev_qs = prev_questions if prev_questions is not None else [q for q in state.get("candidate_questions", []) if isinstance(q, dict)]
+        prev_hyps = prev_hypotheses if prev_hypotheses is not None else []
+        est_defs = self.ledgers.get_latest_estimand_definitions(project_id=cur_pid)
+        journal_fatals = self._load_journal_proven_fatals(project_id=cur_pid)
+        directly_reconciled_j_qids = {
+            str(q.get("question_id"))
+            for q in new_questions
+            if str(q.get("question_id")) in est_defs
+            and int(q.get("estimand_version", 1)) == int(est_defs[str(q.get("question_id"))].get("estimand_version", 1))
+        }
+        active_hyps_list = state.setdefault("active_hypotheses", [])
+
+        for nq in new_questions:
+            nq_qid = str(nq.get("question_id") or "")
+            matched_j_qid: str | None = nq_qid if nq_qid in est_defs and int(nq.get("estimand_version", 1)) > 1 else None
+            # 1. If question was renumbered during reconsolidation after an estimand bump, match unique (initial_estimand, unit, prediction_wedge) from journal (R6-2)
+            nq_est_math = _norm_math_spec(nq.get("estimand", ""))
+            nq_unit_math = _norm_math_spec(nq.get("independent_unit", ""))
+            nq_wedge_math = _norm_math_spec(nq.get("prediction_wedge", ""))
+            if int(nq.get("estimand_version", 1)) == 1 and nq_est_math:
+                cand_j_matches: list[tuple[str, dict[str, Any]]] = []
+                for j_qid, j_def in est_defs.items():
+                    if j_qid in directly_reconciled_j_qids and j_qid != nq_qid:
+                        continue
+                    init_est_m = _norm_math_spec(j_def.get("initial_estimand") or "")
+                    j_unit_m = _norm_math_spec(j_def.get("independent_unit") or "")
+                    j_wedge_m = _norm_math_spec(j_def.get("prediction_wedge") or "")
+                    j_ver = int(j_def.get("estimand_version", 1))
+                    if (
+                        j_ver > 1
+                        and init_est_m
+                        and init_est_m == nq_est_math
+                        and (not j_unit_m or j_unit_m == nq_unit_math)
+                        and (not j_wedge_m or not nq_wedge_math or j_wedge_m == nq_wedge_math)
+                        and j_def.get("estimand")
+                    ):
+                        cand_j_matches.append((j_qid, j_def))
+                if len(cand_j_matches) == 1:
+                    m_jqid, j_def = cand_j_matches[0]
+                    matched_j_qid = m_jqid
+                    directly_reconciled_j_qids.add(m_jqid)
+                    nq["estimand_version"] = int(j_def["estimand_version"])
+                    nq["estimand"] = str(j_def["estimand"])
+                    if j_def.get("prediction_wedge"):
+                        nq["prediction_wedge"] = str(j_def["prediction_wedge"])
+
+            # 1b. Rehydrate ONLY explicitly adopted hypotheses for revised estimand_version > 1 (R6-2 & C-P1-20)
+            ev_now = int(nq.get("estimand_version", 1))
+            if ev_now > 1:
+                adopted_pool: list[dict[str, Any]] = []
+                if matched_j_qid and matched_j_qid in est_defs:
+                    adopted_pool.extend(est_defs[matched_j_qid].get("adopted_hypotheses") or [])
+                for ph in prev_hyps:
+                    if str(ph.get("question_id") or "") in {nq_qid, matched_j_qid} and int(ph.get("estimand_version") or 0) == ev_now:
+                        adopted_pool.append(ph)
+                existing_ver_hids = {
+                    str(h.get("hypothesis_id"))
+                    for h in active_hyps_list
+                    if str(h.get("question_id") or "") == nq_qid and int(h.get("estimand_version") or 0) == ev_now
+                }
+                for idx_ah, ah in enumerate(adopted_pool, start=1):
+                    if not isinstance(ah, dict):
+                        continue
+                    stmt_ah = str(ah.get("statement") or "").strip()
+                    if not stmt_ah:
+                        continue
+                    hid_ah = str(ah.get("hypothesis_id") or f"{nq_qid}_H{idx_ah}_V{ev_now}")
+                    if matched_j_qid and matched_j_qid != nq_qid and hid_ah.startswith(f"{matched_j_qid}_"):
+                        hid_ah = f"{nq_qid}_{hid_ah[len(matched_j_qid) + 1:]}"
+                    if hid_ah not in existing_ver_hids:
+                        active_hyps_list.append(
+                            {
+                                **dict(ah),
+                                "hypothesis_id": hid_ah,
+                                "question_id": nq_qid,
+                                "estimand_version": ev_now,
+                            }
+                        )
+                        existing_ver_hids.add(hid_ah)
+
+            # 2. Rehydrate proven_fatal_checks ONLY when exact (unit, estimand, prediction_wedge) spec digest matches!
+            nq_spec_d = self._estimand_spec_digest(nq)
+            for pq in prev_qs:
+                if self._estimand_spec_digest(pq) == nq_spec_d:
+                    prev_pfc = pq.get("proven_fatal_checks")
+                    if isinstance(prev_pfc, dict) and prev_pfc:
+                        dst_pfc = nq.setdefault("proven_fatal_checks", {})
+                        for vk, vmap in prev_pfc.items():
+                            if isinstance(vmap, dict):
+                                dst_pfc.setdefault(str(vk), {}).update(copy.deepcopy(vmap))
+                    break
+
+            fp_now = self._estimand_fatal_fingerprint(nq, ev_now, project_id=cur_pid)
+            lin_now = self._estimand_lineage_fatal_key(nq, ev_now, project_id=cur_pid)
+            for cand_fp in (lin_now, fp_now):
+                if cand_fp in journal_fatals:
+                    nq.setdefault("proven_fatal_checks", {}).setdefault(str(ev_now), {}).update(
+                        copy.deepcopy(journal_fatals[cand_fp])
+                    )
 
     # =========================================================================
     # PHASE 7: Context-Stripped Allow-List Independent Falsification
@@ -4060,39 +6223,186 @@ class PhaseController:
             and q.get("verdict") != CandidateVerdict.STOP.value
         ]
 
-        counter_lines = ["# Phase 7 Context-Stripped Independent Falsification Audit (D38/D39)", ""]
-        alt_lines = ["# Serious Alternative Explanations & H0 Sufficiency Checks", ""]
         verif_lines = ["# Independent Falsification Verification Log", ""]
-        evidence_rows: list[dict[str, Any]] = []
 
-        prov_all = self.ledgers.read_all("provenance")
-        existing_ev_all = self.ledgers.read_all("evidence")
+        cur_pid = str(state.get("project_id") or "").strip()
+        active_cons_id_p7 = state.get("execution_disclosure", {}).get("active_consolidation_id")
+        prov_all = [
+            p
+            for p in self.ledgers.read_all("provenance")
+            if not active_cons_id_p7 or p.get("consolidation_id") == active_cons_id_p7
+        ]
+        existing_ev_all = [
+            ev
+            for ev in self.ledgers.read_all("evidence")
+            if not cur_pid or not ev.get("project_id") or str(ev.get("project_id")) == cur_pid
+        ]
+        looks_summary = self.ledgers.compute_epistemic_summary(project_id=cur_pid or None)
+        journal_fatals_by_fp = self._load_journal_proven_fatals(project_id=cur_pid or None)
         p7_cache = self._load_turn_cache("phase7_turn_cache.json")
         explicit_reaudit = question_ids is not None
 
         for q in targets:
             qid = q["question_id"]
             est_ver = int(q.get("estimand_version", 1))
-            prior_same_ver_checks = (
-                dict(q.get("falsification_checks"))
-                if q.get("falsified_estimand_version") == est_ver and isinstance(q.get("falsification_checks"), dict)
-                else {}
-            )
-            proposers = {
-                str(p.get("agent"))
+            ver_key = str(est_ver)
+            fp_key = self._estimand_fatal_fingerprint(q, est_ver, project_id=cur_pid or None)
+            lin_key = self._estimand_lineage_fatal_key(q, est_ver, project_id=cur_pid or None)
+
+            # B10, C-P0-11, NEW-P0-01 & R3-NEW-P0-01: Persist proven FAIL_FATAL checks keyed to exact question + spec digest!
+            proven_store = q.setdefault("proven_fatal_checks", {})
+            if not isinstance(proven_store, dict):
+                proven_store = {}
+                q["proven_fatal_checks"] = proven_store
+            ver_proven_map: dict[str, dict[str, Any]] = dict(journal_fatals_by_fp.get(lin_key) or {})
+            ver_proven_map.update(dict(journal_fatals_by_fp.get(fp_key) or {}))
+            ver_proven_map.update(dict(proven_store.get(ver_key) or {}))
+            if ver_proven_map:
+                proven_store[ver_key] = dict(ver_proven_map)
+
+            def _harvest_proven_fatals(source_checks: dict[str, Any] | None) -> None:
+                if not isinstance(source_checks, dict):
+                    return
+                for ck_name, ck_val in source_checks.items():
+                    if (
+                        isinstance(ck_val, dict)
+                        and ck_val.get("outcome") == FalsificationCheckOutcome.FAIL_FATAL.value
+                        and ck_val.get("verified_proof") is True
+                    ):
+                        c_idx = _check_index_from_key(ck_name)
+                        norm_k = f"C{c_idx:02d}" if c_idx is not None else str(ck_name)
+                        rec_to_save = {**dict(ck_val), "_source_key": str(ck_name)}
+                        is_new_journal = norm_k not in (journal_fatals_by_fp.get(fp_key) or {})
+                        ver_proven_map[norm_k] = rec_to_save
+                        if is_new_journal:
+                            journal_fatals_by_fp.setdefault(fp_key, {})[norm_k] = dict(rec_to_save)
+                            journal_fatals_by_fp.setdefault(lin_key, {})[norm_k] = dict(rec_to_save)
+                            self.ledgers.append_journal(
+                                "PROVEN_FATAL_CHECK",
+                                {
+                                    "project_id": cur_pid or None,
+                                    "question_id": qid,
+                                    "estimand_version": est_ver,
+                                    "estimand_fingerprint": fp_key,
+                                    "lineage_spec_key": lin_key,
+                                    "check_key": norm_k,
+                                    "check_record": rec_to_save,
+                                },
+                                state_revision=int(state.get("execution_disclosure", {}).get("state_revision", 0)),
+                            )
+                if ver_proven_map:
+                    proven_store[ver_key] = dict(ver_proven_map)
+
+            if q.get("falsified_estimand_version") in {est_ver, None} and isinstance(q.get("falsification_checks"), dict):
+                _harvest_proven_fatals(q.get("falsification_checks"))
+
+            def _overlay_sticky_fatals(target_checks: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+                if not ver_proven_map:
+                    return target_checks
+                merged = dict(target_checks)
+                key_by_idx: dict[int, str] = {}
+                for existing_k in merged:
+                    e_idx = _check_index_from_key(existing_k)
+                    if e_idx is not None:
+                        key_by_idx[e_idx] = existing_k
+                for norm_k, fatal_rec in ver_proven_map.items():
+                    f_idx = _check_index_from_key(norm_k)
+                    clean_rec = {k: v for k, v in fatal_rec.items() if k != "_source_key"}
+                    if f_idx is not None and f_idx in key_by_idx:
+                        cur_k = key_by_idx[f_idx]
+                        src_k = str(fatal_rec.get("_source_key") or "")
+                        if src_k and src_k != cur_k and cur_k == PHASE7_CHECK_NAMES_10[f_idx - 1]:
+                            del merged[cur_k]
+                            merged[src_k] = clean_rec
+                            key_by_idx[f_idx] = src_k
+                        else:
+                            merged[cur_k] = clean_rec
+                    else:
+                        dst_k = str(fatal_rec.get("_source_key") or norm_k)
+                        merged[dst_k] = clean_rec
+                return merged
+
+            proposer_rows = [
+                p
                 for p in prov_all
                 if qid in (p.get("mapped_question_ids") or [])
-            }
-            active_agents = self.registry.get_active_discovery_agents()
-            ordered_falsifiers = [a for a in active_agents if a not in proposers] + [
-                a for a in active_agents if a in proposers
             ]
-            falsifier = ordered_falsifiers[0] if ordered_falsifiers else None
+            proposers = {str(p.get("agent")) for p in proposer_rows if p.get("agent")}
+            avail_p7 = state.get("available_agents") or {}
+            fp_obj_p7 = state.get("frozen_proposals") or {}
+            frozen_c1_props = fp_obj_p7.get("proposals") or {}
+            addendum_cycles_p7 = fp_obj_p7.get("addendum_cycles") or []
 
-            raw_family_tests = self.ledgers.get_family_tests(qid)
-            clean_code_map = self._collect_stripped_pilot_code(qid)
-            looks_summary = self.ledgers.compute_epistemic_summary()
-            q_hyps = [h for h in state.get("active_hypotheses", []) if h.get("question_id") == qid]
+            def _proposer_fam_p7(ag_n: str, cyc_id: int = 1) -> str:
+                if cyc_id > 1:
+                    for ac in addendum_cycles_p7:
+                        if isinstance(ac, dict) and int(ac.get("cycle_id", 0)) == cyc_id:
+                            f_add = (((ac.get("proposals") or {}).get(ag_n) or {}).get("independence_record") or {}).get("family")
+                            if f_add in {"gemini", "claude", "codex"}:
+                                return str(f_add)
+                f_c1 = ((frozen_c1_props.get(ag_n) or {}).get("independence_record") or {}).get("family")
+                if f_c1 in {"gemini", "claude", "codex"}:
+                    return str(f_c1)
+                for ac in addendum_cycles_p7:
+                    if isinstance(ac, dict):
+                        f_any = (((ac.get("proposals") or {}).get(ag_n) or {}).get("independence_record") or {}).get("family")
+                        if f_any in {"gemini", "claude", "codex"}:
+                            return str(f_any)
+                cand_f = str((avail_p7.get(ag_n) or {}).get("verified_family") or (avail_p7.get(ag_n) or {}).get("family") or "UNVERIFIED")
+                return cand_f if cand_f in {"gemini", "claude", "codex"} else "UNVERIFIED"
+
+            def _active_falsifier_fam_p7(ag_n: str) -> str:
+                # C-P1-18: Resolve active falsifier family strictly from live probe state (never stale Cycle 1 provider mapping!)
+                cand_f = str((avail_p7.get(ag_n) or {}).get("verified_family") or (avail_p7.get(ag_n) or {}).get("family") or "UNVERIFIED")
+                return cand_f if cand_f in {"gemini", "claude", "codex"} else "UNVERIFIED"
+
+            proposer_fams = {
+                _proposer_fam_p7(str(pr.get("agent")), int(pr.get("cycle_id", 1) or 1))
+                for pr in proposer_rows
+                if pr.get("agent")
+            } - {"UNVERIFIED"}
+            active_agents = self.registry.get_active_discovery_agents()
+            # C-P1-18: Prefer verified independent families BEFORE unverified families, then same-family non-proposers, then proposers!
+            ordered_falsifiers = (
+                [
+                    a
+                    for a in active_agents
+                    if a not in proposers and _active_falsifier_fam_p7(a) != "UNVERIFIED" and _active_falsifier_fam_p7(a) not in proposer_fams
+                ]
+                + [
+                    a
+                    for a in active_agents
+                    if a not in proposers and _active_falsifier_fam_p7(a) == "UNVERIFIED"
+                ]
+                + [
+                    a
+                    for a in active_agents
+                    if a not in proposers and _active_falsifier_fam_p7(a) != "UNVERIFIED" and _active_falsifier_fam_p7(a) in proposer_fams
+                ]
+                + [a for a in active_agents if a in proposers]
+            )
+
+            tid = f"FALSIFY_{qid}_V{est_ver}"
+            raw_cached_entry = p7_cache.get(tid)
+            # R3-1 & C-P1-03: Restore cached actual falsifier agent ONLY when raw-log integrity check passes!
+            if (
+                not explicit_reaudit
+                and isinstance(raw_cached_entry, dict)
+                and raw_cached_entry.get("output_text")
+                and raw_cached_entry.get("agent")
+                and self._cached_turn_integrity_ok(raw_cached_entry)
+            ):
+                falsifier: str | None = str(raw_cached_entry["agent"])
+            else:
+                falsifier = ordered_falsifiers[0] if ordered_falsifiers else None
+
+            raw_family_tests = self.ledgers.get_family_tests(qid, project_id=cur_pid or None)
+            clean_code_map = self._collect_stripped_pilot_code(qid, raw_family_tests)
+            q_hyps = [
+                h
+                for h in state.get("active_hypotheses", [])
+                if h.get("question_id") == qid and int(h.get("estimand_version", est_ver)) == est_ver
+            ]
             q_for_p7 = dict(q)
             if q.get("identifiability_raw"):
                 q_for_p7["identifiability"] = q["identifiability_raw"]
@@ -4118,8 +6428,6 @@ class PhaseController:
 
             fals_tier, pkt, pkt_sha = _build_p7_for_agent(falsifier)
 
-            tid = f"FALSIFY_{qid}_V{est_ver}"
-            raw_cached_entry = p7_cache.get(tid)
             # N7: Reuse pending AWAITING_HOST replication_id even on explicit `falsify --question` so host reply matches!
             if (
                 explicit_reaudit
@@ -4159,9 +6467,20 @@ class PhaseController:
             self.scheduler.add_node(node)
 
             def _clear_unverified_verdict(target_q: dict[str, Any]) -> None:
-                # N3: Reset GO/verdict & gates whenever falsification is incomplete so INV-03 never trips!
+                # N3 & B10: Reset GO/verdict when falsification is incomplete while preserving sticky proven fatals!
                 target_q["falsification_completed"] = False
                 target_q["falsified_estimand_version"] = None
+                base_unknowns = {
+                    cname: {
+                        "outcome": FalsificationCheckOutcome.CANNOT_DETERMINE.value,
+                        "reason": "Phase 7 independent falsification incomplete or failed.",
+                        "verified_proof": False,
+                    }
+                    for cname in PHASE7_CHECK_NAMES_10
+                }
+                existing_chks = target_q.get("falsification_checks")
+                seed_chks = dict(existing_chks) if isinstance(existing_chks, dict) and len(existing_chks) == 10 else base_unknowns
+                target_q["falsification_checks"] = _overlay_sticky_fatals(seed_chks)
                 if target_q.get("verdict") != CandidateVerdict.STOP.value:
                     target_q["verdict"] = None
                     target_q["gates_g1_g4"] = {
@@ -4173,23 +6492,29 @@ class PhaseController:
 
             if falsifier is None:
                 self.scheduler.mark_completed(tid, absent_recorded=True, state=state)
-                checks_10 = {
-                    cname: {
-                        "outcome": FalsificationCheckOutcome.CANNOT_DETERMINE.value,
-                        "reason": "No authorized external agent available for independent falsification.",
-                        "verified_proof": False,
+                checks_10 = _overlay_sticky_fatals(
+                    {
+                        cname: {
+                            "outcome": FalsificationCheckOutcome.CANNOT_DETERMINE.value,
+                            "reason": "No authorized external agent available for independent falsification.",
+                            "verified_proof": False,
+                        }
+                        for cname in PHASE7_CHECK_NAMES_10
                     }
-                    for cname in PHASE7_CHECK_NAMES_10
-                }
+                )
                 _clear_unverified_verdict(q)
                 q["falsification_checks"] = checks_10
-                counter_lines.append(f"## `{qid}` (`estimand_version={est_ver}`) — UNAUDITED (No Active Agent)")
-                counter_lines.append("")
                 continue
 
             from_cache = False
             raw_p7_out: str | None = None
-            if isinstance(cached_p7, dict) and cached_p7.get("packet_sha256") == pkt_sha and cached_p7.get("output_text"):
+            if (
+                isinstance(cached_p7, dict)
+                and cached_p7.get("packet_sha256") == pkt_sha
+                and cached_p7.get("output_text")
+                and int(cached_p7.get("estimand_version", est_ver)) == est_ver
+                and self._cached_turn_integrity_ok(cached_p7)
+            ):
                 raw_p7_out = str(cached_p7["output_text"])
                 from_cache = True
                 self.scheduler.mark_completed(tid, state=state)
@@ -4197,10 +6522,18 @@ class PhaseController:
                 budget_blocked = False
                 last_err_detail = "FAILED_UNAVAILABLE"
                 for cand_idx, cand_falsifier in enumerate(ordered_falsifiers):
-                    if cand_idx > 0:
+                    if cand_idx > 0 or falsifier != cand_falsifier:
                         falsifier = cand_falsifier
                         fals_tier, pkt, pkt_sha = _build_p7_for_agent(falsifier)
                         node.assigned_agent = falsifier
+                        node.cache_key = make_cache_key(
+                            task_type="INDEPENDENT_FALSIFICATION",
+                            packet_sha256=pkt_sha,
+                            agent=falsifier,
+                            model=None,
+                            role="INDEPENDENT_FALSIFIER",
+                            replication_id=rep_id,
+                        )
                     can_run, _ = self.scheduler.can_dispatch_task(node, state["resource_usage"], limits)
                     if not can_run:
                         budget_blocked = True
@@ -4221,13 +6554,24 @@ class PhaseController:
                             metadata={"required_consent_tier": fals_tier},
                         )
                         self.scheduler.mark_running(tid, state=state)
-                        res = self.registry.run_task(falsifier, task)
-                        self._record_agent_session(state, task, res, is_falsification=True)
+                        res = self._dispatch_agent_task(
+                            falsifier,
+                            task,
+                            state=state,
+                            limits=limits,
+                            is_falsification=True,
+                        )
                     finally:
                         self.workspace.cleanup_staging_dir(staging)
 
                     if res.status == TaskStatus.AWAITING_HOST.value:
-                        p7_cache[tid] = {"packet_sha256": pkt_sha, "replication_id": rep_id, "output_text": None}
+                        p7_cache[tid] = {
+                            "agent": falsifier,
+                            "estimand_version": est_ver,
+                            "packet_sha256": pkt_sha,
+                            "replication_id": rep_id,
+                            "output_text": None,
+                        }
                         self._save_turn_cache("phase7_turn_cache.json", p7_cache)
                         self.scheduler.mark_awaiting_host(tid, state=state)
                         self.state_store.save(state)
@@ -4239,9 +6583,25 @@ class PhaseController:
                             f"Awaiting host falsification response for {tid}.",
                         )
                     if res.succeeded and res.output_text is not None:
-                        raw_p7_out = res.output_text
-                        p7_cache[tid] = {"packet_sha256": pkt_sha, "replication_id": rep_id, "output_text": raw_p7_out}
-                        self._save_turn_cache("phase7_turn_cache.json", p7_cache)
+                        raw_p7_out = _scrub_utf8_surrogates(res.output_text)
+                        had_raw_surrogate = _contains_unpaired_surrogate(res.output_text)
+                        if not had_raw_surrogate:
+                            p7_cache[tid] = {
+                                "agent": falsifier,
+                                "reported_model": res.reported_model,
+                                "transport": res.transport,
+                                "raw_stdout_path": res.raw_stdout_path,
+                                "raw_stdout_sha256": res.raw_stdout_sha256,
+                                "output_sha256": sha256_text(raw_p7_out),
+                                "estimand_version": est_ver,
+                                "packet_sha256": pkt_sha,
+                                "replication_id": rep_id,
+                                "output_text": raw_p7_out,
+                            }
+                            self._save_turn_cache("phase7_turn_cache.json", p7_cache)
+                        else:
+                            # R4-NEW-P0-02: Never cache unpaired-surrogate responses; force audit incomplete below
+                            raw_p7_out = res.output_text
                         break
                     last_err_detail = res.error_detail or res.status
                     if res.status in _UNCHARGED_UNAVAILABLE_STATUSES and (cand_idx + 1) < len(ordered_falsifiers):
@@ -4249,28 +6609,38 @@ class PhaseController:
                     break
 
                 if raw_p7_out is None:
+                    _clear_unverified_verdict(q)
                     if budget_blocked:
                         self.scheduler.mark_completed(tid, absent_recorded=True, state=state)
+                        if not self._is_decision_d_held_by_pi(state.get("project_id")):
+                            self._raise_decision_d_budget(state, PhaseId.PHASE_7_FALSIFICATION.value)
+                            self.state_store.save(state)
+                            return self._outcome(
+                                PhaseId.PHASE_7_FALSIFICATION,
+                                EXIT_WAITING_FOR_PI,
+                                state,
+                                artifacts,
+                                f"Falsification budget exhausted on {tid}; raised Decision D for PI.",
+                            )
                     else:
                         self.scheduler.mark_failed(tid, last_err_detail, state=state)
-                    _clear_unverified_verdict(q)
                     continue
 
             checks_10, parsed_count = self._parse_and_classify_phase7_checks_with_count(raw_p7_out)
-            if parsed_count == 0:
-                self.scheduler.mark_failed(tid, "FAILED_UNPARSEABLE_PHASE7_OUTPUT", state=state)
+            _harvest_proven_fatals(checks_10)
+            checks_10 = _overlay_sticky_fatals(checks_10)
+
+            # C-P1-19: Require all 10 distinct checks before marking falsification_completed = True!
+            if parsed_count < len(PHASE7_CHECK_NAMES_10):
+                err_code = (
+                    "FAILED_UNPARSEABLE_PHASE7_OUTPUT"
+                    if parsed_count == 0
+                    else f"FAILED_INCOMPLETE_PHASE7_OUTPUT({parsed_count}/10)"
+                )
+                self.scheduler.mark_failed(tid, err_code, state=state)
                 _clear_unverified_verdict(q)
                 q["falsification_checks"] = checks_10
                 continue
-
-            # B10: Proven FAIL_FATAL on the same estimand_version cannot be erased by re-rolling Phase 7!
-            for cname, prev_c in prior_same_ver_checks.items():
-                if (
-                    isinstance(prev_c, dict)
-                    and prev_c.get("outcome") == FalsificationCheckOutcome.FAIL_FATAL.value
-                    and prev_c.get("verified_proof") is True
-                ):
-                    checks_10[cname] = dict(prev_c)
 
             self.scheduler.mark_completed(tid, state=state)
             verif_lines.append(
@@ -4284,17 +6654,18 @@ class PhaseController:
             if q.get("verdict") != CandidateVerdict.STOP.value:
                 q["verdict"] = None
 
-            counter_lines.append(f"## `{qid}` (`estimand_version={est_ver}`)")
             for cname, cval in checks_10.items():
-                counter_lines.append(f"- **{cname}**: `{cval['outcome']}` — {cval.get('reason', '')}")
                 if cval["outcome"] == FalsificationCheckOutcome.CONTESTED_FATAL.value:
-                    dis_id = f"DIS_FALS_{qid}_{cname[:3]}"
+                    c_idx = _check_index_from_key(cname)
+                    short_tag = f"C{c_idx:02d}" if c_idx is not None else cname[:3]
+                    dis_id = f"DIS_FALS_{qid}_V{est_ver}_{short_tag}"
                     existing_dis = state.setdefault("unresolved_disagreements", [])
                     existing_dis[:] = [d for d in existing_dis if d.get("disagreement_id") != dis_id]
                     existing_dis.append(
                         {
                             "disagreement_id": dis_id,
                             "question_id": qid,
+                            "estimand_version": est_ver,
                             "topic": f"Unverified CONTESTED_FATAL falsification claim on {cname}",
                             "agent_positions": {
                                 p: (
@@ -4308,14 +6679,10 @@ class PhaseController:
                                 )
                                 for p in ("gemini", "claude", "codex")
                             },
-                            "settling_test_id": f"VERIFY_{qid}_{cname[:3]}",
+                            "settling_test_id": f"VERIFY_{qid}_{short_tag}",
                             "status": "OPEN",
                         }
                     )
-            counter_lines.append("")
-            alt_lines.append(
-                f"- `{qid}` H0 / abiotic check (`C09`): `{checks_10['C09_equal_power_h0_or_abiotic_rival_sufficiency']['outcome']}`"
-            )
 
             # A-P0-11 & A-P1-4: LLM text critique is INFERRED & UNTESTED|CONTRADICTED; avoid duplicate ledger append on cached replay
             any_fail = any(c["outcome"] == FalsificationCheckOutcome.FAIL_FATAL.value for c in checks_10.values())
@@ -4333,9 +6700,9 @@ class PhaseController:
                 None,
             )
             if from_cache and existing_p7_ev is not None:
-                ev_id = str(existing_p7_ev.get("record_id") or existing_p7_ev.get("claim_id"))
+                pass
             else:
-                ev_id = self.ledgers.append_evidence(
+                self.ledgers.append_evidence(
                     claim_id=f"CLM_{qid}_P7",
                     question_id=qid,
                     estimand_version=est_ver,
@@ -4348,24 +6715,69 @@ class PhaseController:
                     basis_and_location="06_FALSIFICATION/COUNTEREXAMPLES.md",
                     what_changes_this_status="Holdout or external independent error-source confirmation after Decision F.",
                     state_revision=int(state["execution_disclosure"].get("state_revision", 0)),
+                    project_id=cur_pid or None,
                 )
-            evidence_rows.append(
-                {
-                    "evidence_id": ev_id,
-                    "claim_id": f"CLM_{qid}_P7",
-                    "question_id": qid,
-                    "estimand_version": est_ver,
-                    "data_status": d_status,
-                    "evidence_source": e_source,
-                    "test_status": t_status,
-                    "reproduction_scope": "discovery_partition_only",
-                }
+
+        # C-P2-04 & R4-P1-2: Render shared Phase 7 reports scoped to current project_id
+        counter_lines = ["# Phase 7 Context-Stripped Independent Falsification Audit (D38/D39)", ""]
+        alt_lines = ["# Serious Alternative Explanations & H0 Sufficiency Checks", ""]
+        all_ev_now = [
+            ev
+            for ev in self.ledgers.read_all("evidence")
+            if not cur_pid or not ev.get("project_id") or str(ev.get("project_id")) == cur_pid
+        ]
+        evidence_rows = []
+        for q_all in state.get("candidate_questions", []):
+            q_all_id = q_all["question_id"]
+            q_all_ver = int(q_all.get("estimand_version", 1))
+            chks_all = q_all.get("falsification_checks")
+            if not isinstance(chks_all, dict) or not chks_all:
+                continue
+            status_suffix = "" if q_all.get("falsification_completed") else " — INCOMPLETE / UNAUDITED"
+            counter_lines.append(f"## `{q_all_id}` (`estimand_version={q_all_ver}`){status_suffix}")
+            for cname, cval in chks_all.items():
+                if isinstance(cval, dict):
+                    counter_lines.append(f"- **{cname}**: `{cval.get('outcome')}` — {cval.get('reason', '')}")
+            counter_lines.append("")
+            c09_entry = _lookup_phase7_check(chks_all, 9)
+            c09_out = c09_entry.get("outcome", "CANNOT_DETERMINE") if isinstance(c09_entry, dict) else "CANNOT_DETERMINE"
+            alt_lines.append(f"- `{q_all_id}` H0 / abiotic check (`C09`): `{c09_out}`")
+
+            latest_p7_ev = next(
+                (
+                    ev
+                    for ev in reversed(all_ev_now)
+                    if ev.get("claim_id") == f"CLM_{q_all_id}_P7" and int(ev.get("estimand_version", 0)) == q_all_ver
+                ),
+                None,
             )
+            if latest_p7_ev is not None:
+                evidence_rows.append(
+                    {
+                        "evidence_id": str(latest_p7_ev.get("record_id") or latest_p7_ev.get("claim_id")),
+                        "claim_id": f"CLM_{q_all_id}_P7",
+                        "question_id": q_all_id,
+                        "estimand_version": q_all_ver,
+                        "data_status": str(latest_p7_ev.get("data_status") or "Derived observation"),
+                        "evidence_source": str(latest_p7_ev.get("evidence_source") or "INFERRED"),
+                        "test_status": str(latest_p7_ev.get("test_status") or "UNTESTED"),
+                        "reproduction_scope": str(latest_p7_ev.get("reproduction_scope") or "discovery_partition_only"),
+                    }
+                )
 
         base_f = self.workspace.workspace_root / "06_FALSIFICATION"
-        atomic_write_bytes(base_f / "COUNTEREXAMPLES.md", ("\n".join(counter_lines) + "\n").encode("utf-8"))
-        atomic_write_bytes(base_f / "ALTERNATIVE_EXPLANATIONS.md", ("\n".join(alt_lines) + "\n").encode("utf-8"))
-        atomic_write_bytes(base_f / "INDEPENDENT_VERIFICATION.md", ("\n".join(verif_lines) + "\n").encode("utf-8"))
+        atomic_write_bytes(
+            base_f / "COUNTEREXAMPLES.md",
+            _scrub_utf8_surrogates("\n".join(counter_lines) + "\n").encode("utf-8"),
+        )
+        atomic_write_bytes(
+            base_f / "ALTERNATIVE_EXPLANATIONS.md",
+            _scrub_utf8_surrogates("\n".join(alt_lines) + "\n").encode("utf-8"),
+        )
+        atomic_write_bytes(
+            base_f / "INDEPENDENT_VERIFICATION.md",
+            _scrub_utf8_surrogates("\n".join(verif_lines) + "\n").encode("utf-8"),
+        )
         self.state_store.write_csv_view(
             "06_FALSIFICATION/EVIDENCE_MATRIX.csv",
             [
@@ -4402,15 +6814,61 @@ class PhaseController:
             f"Completed Phase 7 falsification audit for {len(targets)} unblocked question(s).",
         )
 
-    def _collect_stripped_pilot_code(self, qid: str) -> dict[str, str]:
+    def _collect_stripped_pilot_code(
+        self,
+        qid: str,
+        family_tests: list[dict[str, Any]] | None = None,
+    ) -> dict[str, str]:
+        """Collect comment-stripped pilot scripts for qid, verifying registered script_sha256 digests (C-P1-18)."""
         scripts_dir = self.workspace.workspace_root / "05_PILOT_EXPERIMENTS" / "scripts"
         if not scripts_dir.is_dir():
             return {}
+
+        expected_sha_by_name: dict[str, str] = {}
+        candidate_files: dict[str, Path] = {}
+        for trec in family_tests or []:
+            if not isinstance(trec, dict):
+                continue
+            tid = str(trec.get("test_id") or "").strip()
+            exp_sha = str(trec.get("script_sha256") or "").strip()
+            rel_s = str(trec.get("script_relpath") or "").strip()
+            cand_p: Path | None = None
+            if rel_s:
+                p_rel = (self.workspace.workspace_root / rel_s).resolve()
+                if p_rel.is_file() and scripts_dir.resolve() in p_rel.parents:
+                    cand_p = p_rel
+            if cand_p is None and tid:
+                p_tid = scripts_dir / f"{tid.lower()}.py"
+                if p_tid.is_file():
+                    cand_p = p_tid
+            if cand_p is not None:
+                candidate_files[cand_p.name] = cand_p
+                if exp_sha:
+                    expected_sha_by_name[cand_p.name] = exp_sha
+
+        # C-P1-18: Include unregistered globbed scripts ONLY when no family_tests registry exists at all;
+        # when family_tests are registered, strictly require verified script_sha256!
+        if family_tests is None:
+            for py in sorted(scripts_dir.glob("*.py")):
+                if qid.lower() in py.name.lower() and py.name not in candidate_files:
+                    candidate_files[py.name] = py
+
         out: dict[str, str] = {}
-        for py in sorted(scripts_dir.glob("*.py")):
-            if qid.lower() in py.name.lower():
-                raw = py.read_text(encoding="utf-8", errors="replace")
-                out[py.name] = strip_code_comments_and_docstrings(raw)
+        for fname, py_path in sorted(candidate_files.items()):
+            raw_bytes = py_path.read_bytes()
+            exp_sha = expected_sha_by_name.get(fname)
+            if family_tests is not None and not exp_sha:
+                out[fname] = "# SCRIPT_UNREGISTERED_SHA256_WITHHELD"
+                continue
+            if exp_sha:
+                actual_sha = sha256_bytes(raw_bytes)
+                if actual_sha != exp_sha:
+                    out[fname] = (
+                        f"# SCRIPT_SHA256_MISMATCH_WITHHELD: expected={exp_sha}, actual={actual_sha}"
+                    )
+                    continue
+            raw_txt = raw_bytes.decode("utf-8", errors="replace")
+            out[fname] = strip_code_comments_and_docstrings(raw_txt)
         return out
 
     def _build_phase7_packet(
@@ -4467,128 +6925,430 @@ class PhaseController:
         self,
         raw_output: str,
     ) -> tuple[dict[str, dict[str, Any]], int]:
-        """Parse Phase 7 structured JSON fail-closed: missing/unparseable checks -> CANNOT_DETERMINE (A-P0-1)."""
-        parsed_payload: Any = None
-        decoder = json.JSONDecoder()
+        """Parse Phase 7 structured JSON or numbered C01..C10 lines fail-closed, catching duplicate JSON keys (NEW-P0-02, C-P0-09, C-P1-19)."""
+
+        def _preserve_dup_keys_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            out_d: dict[str, Any] = {}
+            dup_counter = 0
+            for k, v in pairs:
+                if k in out_d:
+                    dup_counter += 1
+                    out_d[f"{k}__dup_{dup_counter}"] = v
+                else:
+                    out_d[k] = v
+            return out_d
+
+        had_malformed_or_extra_check = _contains_unpaired_surrogate(raw_output)
+        had_duplicate_checks_container = False
+
+        payloads_to_inspect: list[Any] = []
+        decoder = json.JSONDecoder(object_pairs_hook=_preserve_dup_keys_hook)
         for fmatch in re.finditer(r"```[A-Za-z0-9_-]*\s*(.*?)\s*```", raw_output, re.DOTALL):
             snippet = fmatch.group(1).strip()
             if not snippet or snippet[0] not in "{[":
                 continue
-            try:
-                cand, _ = decoder.raw_decode(snippet)
-                if isinstance(cand, (dict, list)):
-                    parsed_payload = cand
+            pos_s = 0
+            while pos_s < len(snippet):
+                m_sub = re.search(r"[\{\[]", snippet[pos_s:])
+                if not m_sub:
                     break
-            except json.JSONDecodeError:
-                continue
-
-        if parsed_payload is None:
-            for bmatch in re.finditer(r"[\{\[]", raw_output):
+                abs_s = pos_s + m_sub.start()
                 try:
-                    cand, _ = decoder.raw_decode(raw_output[bmatch.start() :])
-                    if isinstance(cand, dict) and (
-                        "checks" in cand
-                        or any(k in cand for k in ("C01", "1", PHASE7_CHECK_NAMES_10[0]))
-                    ):
-                        parsed_payload = cand
+                    cand, end_rel = decoder.raw_decode(snippet[abs_s:])
+                    if _contains_unpaired_surrogate(cand):
+                        had_malformed_or_extra_check = True
+                        cand = _scrub_surrogates_obj(cand)
+                    if isinstance(cand, (dict, list)):
+                        payloads_to_inspect.append(cand)
+                    pos_s = abs_s + max(1, end_rel)
+                except (json.JSONDecodeError, RecursionError, ValueError) as exc_p7f:
+                    if not isinstance(exc_p7f, json.JSONDecodeError):
+                        had_malformed_or_extra_check = True
                         break
-                    if isinstance(cand, list) and cand and isinstance(cand[0], dict):
-                        parsed_payload = cand
-                        break
-                except json.JSONDecodeError:
-                    continue
+                    pos_s = abs_s + 1
 
-        raw_checks = parsed_payload.get("checks") if isinstance(parsed_payload, dict) else parsed_payload
-        list_by_num: dict[int, dict[str, Any]] = {}
-        checks_map: dict[str, Any] = {}
-        if isinstance(raw_checks, list):
-            for pos_idx, entry in enumerate(raw_checks, start=1):
-                if isinstance(entry, dict):
-                    raw_cnum = entry.get("check_number", entry.get("check_id", pos_idx))
-                    m_num = re.search(r"\d+", str(raw_cnum))
-                    cnum = int(m_num.group(0)) if m_num else pos_idx
-                    list_by_num[cnum] = entry
-        elif isinstance(raw_checks, dict):
-            checks_map = raw_checks
-        elif isinstance(parsed_payload, dict):
-            checks_map = parsed_payload
+        if not payloads_to_inspect:
+            pos_r = 0
+            while pos_r < len(raw_output):
+                bmatch = re.search(r"[\{\[]", raw_output[pos_r:])
+                if not bmatch:
+                    break
+                abs_r = pos_r + bmatch.start()
+                try:
+                    cand, end_rel_r = decoder.raw_decode(raw_output[abs_r:])
+                    is_audit_payload = (
+                        isinstance(cand, dict)
+                        and (
+                            any(re.fullmatch(r"checks(?:__dup_\d+)?", str(k)) for k in cand)
+                            or any(_check_index_from_key(re.sub(r"__dup_\d+$", "", str(k).strip())) is not None for k in cand)
+                        )
+                    ) or (isinstance(cand, list) and bool(cand) and isinstance(cand[0], dict))
+                    if is_audit_payload:
+                        if _contains_unpaired_surrogate(cand):
+                            had_malformed_or_extra_check = True
+                            cand = _scrub_surrogates_obj(cand)
+                        payloads_to_inspect.append(cand)
+                        pos_r = abs_r + max(1, end_rel_r)
+                        continue
+                except (json.JSONDecodeError, RecursionError, ValueError) as exc_p7r:
+                    if not isinstance(exc_p7r, json.JSONDecodeError):
+                        had_malformed_or_extra_check = True
+                        break
+                pos_r = abs_r + 1
+
+        if len(payloads_to_inspect) > 1:
+            # R4-NEW-P0-01: Multiple JSON audit blocks in one response fail completion while harvesting all proven fatals!
+            had_duplicate_checks_container = True
+
+        entries_by_num: dict[int, list[tuple[str, Any]]] = {}
+        check_containers: list[tuple[Any, bool]] = []
+        for p_item in payloads_to_inspect:
+            if isinstance(p_item, dict):
+                dup_chk_keys = [k for k in p_item if re.fullmatch(r"checks(?:__dup_\d+)?", str(k))]
+                if dup_chk_keys:
+                    if len(dup_chk_keys) > 1:
+                        had_duplicate_checks_container = True
+                    for dck in dup_chk_keys:
+                        check_containers.append((p_item[dck], False))
+                    # R4-NEW-P0-01: Also inspect any sibling top-level check keys alongside 'checks'!
+                    extra_top_checks: dict[str, Any] = {}
+                    benign_wrapper_keys = {
+                        "summary",
+                        "notes",
+                        "overall_summary",
+                        "audit_summary",
+                        "replication_id",
+                        "question_id",
+                        "estimand_version",
+                    }
+                    for tk, tv in p_item.items():
+                        if tk in dup_chk_keys:
+                            continue
+                        tk_base = re.sub(r"__dup_\d+$", "", str(tk).strip())
+                        if (
+                            _check_index_from_key(tk_base) is not None
+                            or re.match(r"^(?:C\d+|check_\d+|[0-9]{1,2})$", tk_base, re.IGNORECASE)
+                        ):
+                            had_duplicate_checks_container = True
+                            extra_top_checks[tk] = tv
+                        elif tk_base.lower() not in benign_wrapper_keys:
+                            had_malformed_or_extra_check = True
+                    if extra_top_checks:
+                        check_containers.append((extra_top_checks, False))
+                else:
+                    check_containers.append((p_item, True))
+            elif p_item is not None:
+                check_containers.append((p_item, False))
+
+        def _resolve_id_to_cnum(raw_id_str: str) -> int | None:
+            c_idx = _check_index_from_key(raw_id_str)
+            if c_idx is None and re.fullmatch(r"[0-9]{1,2}", raw_id_str):
+                v_i = int(raw_id_str)
+                c_idx = v_i if 1 <= v_i <= 10 else None
+            return c_idx
+
+        benign_top_dict_keys = {
+            "summary",
+            "notes",
+            "overall_summary",
+            "audit_summary",
+            "replication_id",
+            "question_id",
+            "estimand_version",
+        }
+
+        for raw_checks, is_top_dict in check_containers:
+            if isinstance(raw_checks, list):
+                for entry in raw_checks:
+                    if not isinstance(entry, dict):
+                        had_malformed_or_extra_check = True
+                        continue
+                    # C-P1-19 & R3-NEW-P0-02: Inspect ALL present check-ID fields and reject disagreements!
+                    present_id_vals: list[str] = []
+                    bad_id_type = False
+                    for id_field in ("check_id", "check_name", "check_number", "id"):
+                        if id_field in entry and entry[id_field] is not None:
+                            iv = entry[id_field]
+                            if isinstance(iv, bool) or not isinstance(iv, (str, int)):
+                                bad_id_type = True
+                            else:
+                                present_id_vals.append(str(iv).strip())
+                    if bad_id_type or not present_id_vals:
+                        had_malformed_or_extra_check = True
+                        continue
+                    resolved_ids = [_resolve_id_to_cnum(s) for s in present_id_vals]
+                    if any(r is None for r in resolved_ids) or len({r for r in resolved_ids if r is not None}) != 1:
+                        had_malformed_or_extra_check = True
+                        for r_cand in {r for r in resolved_ids if r is not None}:
+                            entries_by_num.setdefault(r_cand, []).append((PHASE7_CHECK_NAMES_10[r_cand - 1], entry))
+                        continue
+                    cnum = resolved_ids[0]
+                    assert cnum is not None
+                    raw_cid = present_id_vals[0]
+                    cname_key = (
+                        raw_cid
+                        if re.match(rf"^C0?{cnum}_[A-Za-z0-9_]+$", raw_cid, re.IGNORECASE)
+                        else PHASE7_CHECK_NAMES_10[cnum - 1]
+                    )
+                    entries_by_num.setdefault(cnum, []).append((cname_key, entry))
+            elif isinstance(raw_checks, dict):
+                for k_raw, val_raw in raw_checks.items():
+                    k_str = str(k_raw).strip()
+                    if re.search(r"__dup_\d+$", k_str):
+                        had_malformed_or_extra_check = True
+                    k_base = re.sub(r"__dup_\d+$", "", k_str)
+                    cnum = _resolve_id_to_cnum(k_base)
+                    if cnum is not None:
+                        cname_key = (
+                            k_base
+                            if (k_base in PHASE7_CHECK_NAMES_10 or re.match(rf"^C0?{cnum}_[A-Za-z0-9_]+$", k_base))
+                            else PHASE7_CHECK_NAMES_10[cnum - 1]
+                        )
+                        entries_by_num.setdefault(cnum, []).append((cname_key, val_raw))
+                    elif is_top_dict and k_base.lower() in benign_top_dict_keys and not re.search(r"__dup_\d+$", k_str):
+                        continue
+                    else:
+                        had_malformed_or_extra_check = True
+
+        # Structured numbered plain-text C01..C10 fallback (e.g. '1. C01_...: FAIL_FATAL | Reproducible calculation...')
+        if not entries_by_num:
+            line_re = re.compile(
+                r"^\s*(?:[-*+]|\d+[.)])?\s*\*{0,2}\s*"
+                r"(C(?:0?[1-9]|10)(?:_[A-Za-z0-9_]+)?)\s*\*{0,2}\s*[:\-—]\s*\*{0,2}\s*"
+                r"(PASS|FAIL_FATAL|CONTESTED_FATAL|MINOR_LIMITATION|CANNOT_DETERMINE|NOT_APPLICABLE)\b"
+                r"\s*\*{0,2}(?:\s*\|\s*(.*))?$",
+                re.IGNORECASE,
+            )
+            for raw_ln in raw_output.splitlines():
+                m_ln = line_re.match(raw_ln)
+                if not m_ln:
+                    continue
+                raw_ckey = m_ln.group(1).strip()
+                raw_out_tok = m_ln.group(2).strip().upper()
+                tail_reason = (m_ln.group(3) or "").strip()
+                cnum = _check_index_from_key(raw_ckey)
+                if cnum is None:
+                    continue
+                cname_key = (
+                    raw_ckey
+                    if re.match(rf"^C0?{cnum}_[A-Za-z0-9_]+$", raw_ckey)
+                    else PHASE7_CHECK_NAMES_10[cnum - 1]
+                )
+                f_dict: dict[str, Any] = {"outcome": raw_out_tok, "reason": tail_reason}
+                # C-P0-09: Extract reproducible_calculation ONLY when concrete numeric calculation proof is explicitly stated!
+                if (
+                    re.search(r"\breproducible\s+calculation\b", tail_reason, re.IGNORECASE)
+                    and re.search(r"\d", tail_reason)
+                    and re.search(r"[=<>+\-*/^%]", tail_reason)
+                ):
+                    f_dict["reproducible_calculation"] = tail_reason
+                elif (
+                    re.search(r"\b(?:mathematical|design)\s+contradiction\b", tail_reason, re.IGNORECASE)
+                    and len(tail_reason) >= 25
+                ):
+                    f_dict["mathematical_or_design_contradiction"] = tail_reason
+                entries_by_num.setdefault(cnum, []).append((cname_key, f_dict))
+
+        valid_raw_outcome_tokens = {
+            *(e.value for e in FalsificationCheckOutcome),
+            "FATAL",
+            "FAIL",
+            "MINOR",
+            "UNKNOWN",
+            "N/A",
+            "NOT APPLICABLE",
+            "MINOR LIMITATION",
+            "CANNOT DETERMINE",
+            "FAIL FATAL",
+            "CONTESTED FATAL",
+        }
+
+        def _extract_valid_outcome_token(obj: Any) -> str | None:
+            if isinstance(obj, str):
+                tok = re.sub(r"[\s\-]+", "_", obj.strip().upper())
+                return tok if (tok in valid_raw_outcome_tokens or obj.strip().upper() in valid_raw_outcome_tokens) else None
+            if isinstance(obj, dict):
+                for ok_k in ("outcome", "status", "result", "verdict", "severity"):
+                    ov = obj.get(ok_k)
+                    if isinstance(ov, str) and ov.strip():
+                        tok = re.sub(r"[\s\-]+", "_", ov.strip().upper())
+                        if tok in valid_raw_outcome_tokens or ov.strip().upper() in valid_raw_outcome_tokens:
+                            return tok
+            return None
+
+        def _has_nested_dup_keys(node: Any) -> bool:
+            """Iterative duplicate-key scan immune to deeply nested JSON RecursionError (R5-NEW-P0-02)."""
+            stack: list[Any] = [node]
+            seen_ids: set[int] = set()
+            while stack:
+                cur = stack.pop()
+                if isinstance(cur, dict):
+                    cid = id(cur)
+                    if cid in seen_ids:
+                        continue
+                    seen_ids.add(cid)
+                    for nk, nv in cur.items():
+                        if re.search(r"__dup_\d+$", str(nk)):
+                            return True
+                        stack.append(nv)
+                elif isinstance(cur, list):
+                    cid = id(cur)
+                    if cid in seen_ids:
+                        continue
+                    seen_ids.add(cid)
+                    stack.extend(cur)
+            return False
+
+        def _strip_dup_suffix_dict(d: dict[str, Any]) -> dict[str, Any]:
+            return {k: v for k, v in d.items() if not re.search(r"__dup_\d+$", str(k))}
+
+        def _classify_single_clean_dict(finding_obj: dict[str, Any], tok: str) -> tuple[dict[str, Any], bool]:
+            if sg is not None and hasattr(sg, "classify_fatal_falsification"):
+                norm_finding = sg.classify_fatal_falsification(finding_obj)
+                if norm_finding.get("alias_conflict") is True:
+                    # Conflicting outcome aliases (e.g. outcome='PASS', status='FAIL_FATAL'):
+                    # preserve proven FAIL_FATAL if present, but never count as a clean completed check (C-P1-19)!
+                    return (
+                        {
+                            "outcome": str(norm_finding["outcome"]),
+                            "reason": str(finding_obj.get("reason") or "Conflicting outcome aliases in Phase 7 check."),
+                            "verified_proof": bool(norm_finding.get("proof_basis")),
+                        },
+                        False,
+                    )
+                return (
+                    {
+                        "outcome": str(norm_finding["outcome"]),
+                        "reason": str(finding_obj.get("reason") or ""),
+                        "verified_proof": bool(norm_finding.get("proof_basis")),
+                    },
+                    True,
+                )
+            final_out = self._classify_fatal_bar(
+                str(finding_obj.get("outcome", tok)).upper(),
+                False,
+                str(finding_obj.get("reason", "")),
+            )
+            return (
+                {
+                    "outcome": final_out,
+                    "reason": str(finding_obj.get("reason", "")),
+                    "verified_proof": False,
+                },
+                True,
+            )
+
+        def _classify_one_entry(raw_ent: Any) -> tuple[dict[str, Any], bool]:
+            # NEW-P0-02 & C-P1-19: Reject nested duplicate JSON keys recursively while preserving any proven FAIL_FATAL!
+            if isinstance(raw_ent, dict) and _has_nested_dup_keys(raw_ent):
+                outcome_like_vals: list[Any] = []
+                proof_variants: list[tuple[str, Any]] = []
+                for rk, rv in raw_ent.items():
+                    base_rk = re.sub(r"__dup_\d+$", "", str(rk)).strip().lower()
+                    if base_rk in {"outcome", "status", "result", "verdict", "severity"}:
+                        outcome_like_vals.append(rv)
+                    elif base_rk in {
+                        "reproducible_calculation",
+                        "mathematical_or_design_contradiction",
+                        "citation",
+                        "fulltext_citation",
+                        "full_text_citation",
+                        "verified_citation",
+                    }:
+                        proof_variants.append((base_rk, rv))
+                base_clean = _strip_dup_suffix_dict(raw_ent)
+                for ok_alias in ("outcome", "status", "result", "verdict", "severity"):
+                    base_clean.pop(ok_alias, None)
+                cand_dicts: list[dict[str, Any]] = []
+                for ov in outcome_like_vals or ["CANNOT_DETERMINE"]:
+                    d_try = {**base_clean, "outcome": ov}
+                    cand_dicts.append(d_try)
+                    for pk_b, pv_b in proof_variants:
+                        if not (isinstance(pv_b, (dict, list)) and _has_nested_dup_keys(pv_b)):
+                            cand_dicts.append({**d_try, pk_b: pv_b})
+                for c_try in cand_dicts:
+                    c_tok = _extract_valid_outcome_token(c_try)
+                    if c_tok is not None:
+                        c_res, _ = _classify_single_clean_dict(c_try, c_tok)
+                        if c_res["outcome"] == FalsificationCheckOutcome.FAIL_FATAL.value and c_res.get("verified_proof") is True:
+                            return c_res, False
+                return (
+                    {
+                        "outcome": FalsificationCheckOutcome.CANNOT_DETERMINE.value,
+                        "reason": "Duplicate nested JSON keys detected in Phase 7 check object (NEW-P0-02).",
+                        "verified_proof": False,
+                    },
+                    False,
+                )
+
+            tok = _extract_valid_outcome_token(raw_ent)
+            if tok is None:
+                return (
+                    {
+                        "outcome": FalsificationCheckOutcome.CANNOT_DETERMINE.value,
+                        "reason": "Check entry missing valid outcome token in Phase 7 output.",
+                        "verified_proof": False,
+                    },
+                    False,
+                )
+            finding_obj = dict(raw_ent) if isinstance(raw_ent, dict) else {"outcome": tok, "reason": str(raw_ent).strip()}
+            return _classify_single_clean_dict(finding_obj, tok)
 
         results: dict[str, dict[str, Any]] = {}
         sg = _try_import_safeguards()
         parsed_count = 0
 
-        for idx, cname in enumerate(PHASE7_CHECK_NAMES_10, start=1):
-            short_key = f"C{idx:02d}"
-            alt_short = f"C{idx}"
-            raw_entry = (
-                list_by_num.get(idx)
-                or checks_map.get(cname)
-                or checks_map.get(short_key)
-                or checks_map.get(alt_short)
-                or checks_map.get(str(idx))
-            )
-
-            if isinstance(raw_entry, dict):
-                parsed_count += 1
-                finding_obj = dict(raw_entry)
-                if not finding_obj.get("reproducible_calculation") and finding_obj.get("reproducible_evidence"):
-                    finding_obj["reproducible_calculation"] = finding_obj["reproducible_evidence"]
-            elif isinstance(raw_entry, str) and raw_entry.strip():
-                parsed_count += 1
-                finding_obj = {"outcome": raw_entry.strip().upper(), "reason": raw_entry.strip()}
-            else:
-                # Fail closed: NEVER default missing or unparseable checks to PASS or raw-prose substring hits!
-                results[cname] = {
+        for idx, default_cname in enumerate(PHASE7_CHECK_NAMES_10, start=1):
+            cand_entries = entries_by_num.get(idx) or []
+            if not cand_entries:
+                results[default_cname] = {
                     "outcome": FalsificationCheckOutcome.CANNOT_DETERMINE.value,
                     "reason": "Check missing or unparseable in Phase 7 structured output.",
                     "verified_proof": False,
                 }
                 continue
 
-            if sg is not None and hasattr(sg, "classify_fatal_falsification"):
-                norm_finding = sg.classify_fatal_falsification(finding_obj)
-                results[cname] = {
-                    "outcome": str(norm_finding["outcome"]),
-                    "reason": str(finding_obj.get("reason") or ""),
-                    "verified_proof": bool(norm_finding.get("proof_basis")),
+            # NEW-P0-02 & C-P1-19: Evaluate all duplicate entries for check idx;
+            # preserve any proven FAIL_FATAL for durable harvesting, while duplicate keys keep audit incomplete!
+            if len(cand_entries) > 1:
+                classified_dups = [(_ck, *_classify_one_entry(_ev)) for _ck, _ev in cand_entries]
+                proven_fatals_in_dups = [
+                    (_ck, _res)
+                    for _ck, _res, _valid in classified_dups
+                    if _res["outcome"] == FalsificationCheckOutcome.FAIL_FATAL.value and _res.get("verified_proof") is True
+                ]
+                if proven_fatals_in_dups:
+                    win_k, win_res = proven_fatals_in_dups[0]
+                    results[win_k] = win_res
+                    continue
+                results[cand_entries[0][0]] = {
+                    "outcome": FalsificationCheckOutcome.CANNOT_DETERMINE.value,
+                    "reason": "Duplicate check keys in Phase 7 output (NEW-P0-02).",
+                    "verified_proof": False,
                 }
-            else:
-                has_proof = bool(
-                    finding_obj.get("reproducible_calculation")
-                    or finding_obj.get("mathematical_or_design_contradiction")
-                )
-                final_out = self._classify_fatal_bar(
-                    str(finding_obj.get("outcome", "CANNOT_DETERMINE")).upper(),
-                    has_proof,
-                    str(finding_obj.get("reason", "")),
-                )
-                results[cname] = {
-                    "outcome": final_out,
-                    "reason": str(finding_obj.get("reason", "")),
-                    "verified_proof": has_proof,
-                }
+                continue
+
+            chosen_key, raw_entry = cand_entries[0]
+            classified_res, valid_entry = _classify_one_entry(raw_entry)
+            results[chosen_key] = classified_res
+            if valid_entry:
+                parsed_count += 1
+
+        if had_malformed_or_extra_check or had_duplicate_checks_container:
+            parsed_count = min(parsed_count, len(PHASE7_CHECK_NAMES_10) - 1)
 
         return results, parsed_count
 
     def _classify_fatal_bar(self, raw_outcome: str, has_proof: bool, reason: str) -> str:
-        """D39: FAIL_FATAL requires reproducible calculation, verified FULL-TEXT source, or math/design contradiction."""
-        sg = _try_import_safeguards()
-        if sg is not None and hasattr(sg, "classify_fatal_falsification"):
-            try:
-                out = _call_flexible(
-                    sg.classify_fatal_falsification,
-                    claimed_outcome=raw_outcome,
-                    has_reproducible_evidence=has_proof,
-                    rationale=reason,
-                )
-                if isinstance(out, str) and out in {e.value for e in FalsificationCheckOutcome}:
-                    return out
-            except TypeError:
-                pass
-
-        if raw_outcome == FalsificationCheckOutcome.FAIL_FATAL.value and not has_proof:
+        """D39 & C-P2-05: Fail-closed fallback when safeguards is unavailable (never elevate unverified FAIL_FATAL)."""
+        del reason
+        valid_outcomes = {e.value for e in FalsificationCheckOutcome}
+        norm = str(raw_outcome or "").strip().upper()
+        if norm not in valid_outcomes:
+            return FalsificationCheckOutcome.CANNOT_DETERMINE.value
+        if norm == FalsificationCheckOutcome.FAIL_FATAL.value and not has_proof:
             return FalsificationCheckOutcome.CONTESTED_FATAL.value
-        return raw_outcome
+        return norm
 
     # =========================================================================
     # PHASE 8: Per-Question SYNTH_Qxxx 15-Column Hard-Gate Synthesis (D40/D41)
@@ -4611,15 +7371,18 @@ class PhaseController:
 
         blocked_qids = self._questions_blocked_on_pi(state)
         target_set = set(question_ids) if question_ids else None
-        matrix_15_rows: list[dict[str, Any]] = []
-        contested_qids: list[str] = []
+        contested_triples: list[tuple[str, int, str]] = []
         go_qids: list[str] = []
+        synthesized_count = 0
 
         for q in state.get("candidate_questions", []):
             qid = q["question_id"]
             if target_set is not None and qid not in target_set:
                 continue
 
+            cur_ev = int(q.get("estimand_version", 1))
+            fals_tid = f"FALSIFY_{qid}_V{cur_ev}"
+            deps = [fals_tid] if fals_tid in self.scheduler.nodes else []
             synth_tid = f"SYNTH_{qid}"
             if synth_tid not in self.scheduler.nodes:
                 self.scheduler.add_node(
@@ -4628,8 +7391,14 @@ class PhaseController:
                         phase=PhaseId.PHASE_8_SYNTHESIS.value,
                         task_type="PER_QUESTION_SYNTHESIS",
                         question_id=qid,
+                        depends_on=deps,
                     )
                 )
+            else:
+                s_node = self.scheduler.get_node(synth_tid)
+                if deps and s_node.depends_on != deps:
+                    s_node.depends_on = deps
+            self.scheduler.refresh_ready(state=state)
 
             # D41: Per-question DAG synthesis — blocked Q001 never stalls sibling Q002!
             if qid in blocked_qids:
@@ -4642,34 +7411,60 @@ class PhaseController:
                 self.scheduler.mark_completed(synth_tid, state=state)
                 continue
 
-            gates, verdict = self._evaluate_question_hard_gates(q)
+            synth_node = self.scheduler.get_node(synth_tid)
+            prereq_not_succeeded = synth_node.status in {
+                TaskStatus.BLOCKED_BY_FAILURE.value,
+                TaskStatus.FAILED.value,
+            } or any(
+                dep_id in self.scheduler.nodes
+                and self.scheduler.nodes[dep_id].status != TaskStatus.SUCCEEDED.value
+                for dep_id in synth_node.depends_on
+            )
+
+            gates, verdict = self._evaluate_question_hard_gates(q, project_id=state.get("project_id"))
             q["gates_g1_g4"] = gates
             # A-P0-12: Do NOT bump estimand_version or clear failed audits until a new estimand is actually proposed!
             q["verdict"] = verdict
             if verdict == CandidateVerdict.GO.value:
                 go_qids.append(qid)
 
-            checks = q.get("falsification_checks") or {}
-            if any(
-                isinstance(c, dict) and c.get("outcome") == FalsificationCheckOutcome.CONTESTED_FATAL.value
-                for c in checks.values()
-            ):
-                contested_qids.append(qid)
+            if q.get("falsified_estimand_version") == cur_ev:
+                checks = q.get("falsification_checks") or {}
+                for ck_k, ck_v in checks.items():
+                    if isinstance(ck_v, dict) and ck_v.get("outcome") == FalsificationCheckOutcome.CONTESTED_FATAL.value:
+                        c_idx = _check_index_from_key(ck_k)
+                        c_tag = f"C{c_idx:02d}" if c_idx is not None else str(ck_k)[:3].upper()
+                        contested_triples.append((qid, cur_ev, c_tag))
 
             diag = self._compute_qualitative_diagnostics_11(q, state)
             q["diagnostics_d05_d15"] = diag
-            self.scheduler.mark_completed(synth_tid, state=state)
+            # C-P1-21 & R4-2: Do NOT mark SYNTH_Qxxx SUCCEEDED when falsification prerequisite did not succeed!
+            if prereq_not_succeeded:
+                self.scheduler.sync_to_state(state)
+            else:
+                self.scheduler.mark_completed(synth_tid, state=state)
+                synthesized_count += 1
 
+        # C-P2-04: Render shared DECISION_MATRIX_15.csv across ALL evaluated questions in state (including historical PI-blocked ones)
+        matrix_15_rows: list[dict[str, Any]] = []
+        for q_all in state.get("candidate_questions", []):
+            if q_all.get("branch_status") == "HOLD: BUDGET":
+                continue
+            g_all = q_all.get("gates_g1_g4") or {}
+            d_all = q_all.get("diagnostics_d05_d15") or {}
+            v_all = q_all.get("verdict")
+            if not v_all or not d_all:
+                continue
             matrix_15_rows.append(
                 {
-                    "question_id": qid,
-                    "estimand_version": q["estimand_version"],
-                    "G1_construct_estimand_validity": gates["G1"],
-                    "G2_artifact_turnover_separation": gates["G2"],
-                    "G3_identifiability": gates["G3"],
-                    "G4_falsification_survival": gates["G4"],
-                    **diag,
-                    "verdict": verdict,
+                    "question_id": q_all["question_id"],
+                    "estimand_version": q_all.get("estimand_version", 1),
+                    "G1_construct_estimand_validity": g_all.get("G1", GateStatus.UNKNOWN.value),
+                    "G2_artifact_turnover_separation": g_all.get("G2", GateStatus.UNKNOWN.value),
+                    "G3_identifiability": g_all.get("G3", GateStatus.UNKNOWN.value),
+                    "G4_falsification_survival": g_all.get("G4", GateStatus.UNKNOWN.value),
+                    **{col: d_all.get(col, "UNKNOWN") for col in DECISION_MATRIX_15_COLUMNS[6:-1]},
+                    "verdict": v_all,
                 }
             )
 
@@ -4710,26 +7505,53 @@ class PhaseController:
             state=state,
         )
 
-        # A-P1-6: Exclude questions whose Decision C has already been settled in decisions.jsonl
-        settled_dec_c_qids = self._settled_decision_c_qids()
-        unsettled_contested_qids = [qid for qid in contested_qids if qid not in settled_dec_c_qids]
+        # A-P1-6 & C-P1-21: Isolate settled AND pending Decision C per structured (question_id, estimand_version, check_tag)!
+        settled_dec_c_triples = self._settled_decision_c_triples(state)
+        cur_ver_map = {
+            str(q.get("question_id")): int(q.get("estimand_version", 1))
+            for q in state.get("candidate_questions", [])
+            if q.get("question_id")
+        }
+        pending_dec_c_triples: set[tuple[str, int, str]] = set()
+        for d in state.get("pending_pi_decisions", []) or []:
+            if (
+                isinstance(d, dict)
+                and d.get("category") == DecisionCategory.DECISION_C.value
+                and d.get("status", "PENDING") == "PENDING"
+            ):
+                pending_dec_c_triples |= self._extract_decision_c_triples_from_record(d, cur_ver_map, allow_current_default=True)
 
-        # Raise Decision C on unresolved CONTESTED_FATAL; otherwise transition cleanly to READY_FOR_DECISION (D41)
+        unsettled_contested_qids: list[str] = []
+        unsettled_check_tags_by_q: dict[str, list[str]] = {}
+        for qid, ev_num, c_tag in contested_triples:
+            if (
+                (qid, ev_num, c_tag) not in settled_dec_c_triples
+                and (qid, ev_num, c_tag) not in pending_dec_c_triples
+            ):
+                if qid not in unsettled_contested_qids:
+                    unsettled_contested_qids.append(qid)
+                unsettled_check_tags_by_q.setdefault(qid, []).append(c_tag)
+
         active_pending_ids = [
             d["decision_id"]
             for d in state.get("pending_pi_decisions", [])
             if isinstance(d, dict) and d.get("status", "PENDING") == "PENDING"
         ]
-        if unsettled_contested_qids and not any(
-            d.get("category") == DecisionCategory.DECISION_C.value
-            and d.get("status", "PENDING") == "PENDING"
-            for d in state.get("pending_pi_decisions", [])
-        ):
+        if unsettled_contested_qids:
             gov = self._get_pi_governance()
+            structured_q_tags = {
+                q_k: sorted(set(unsettled_check_tags_by_q.get(q_k, [])))
+                for q_k in unsettled_contested_qids
+            }
+            structured_q_vers = {q_k: cur_ver_map.get(q_k, 1) for q_k in unsettled_contested_qids}
+            tag_desc = ", ".join(
+                f"{q_k}[v{structured_q_vers[q_k]}]({','.join(structured_q_tags[q_k])})"
+                for q_k in unsettled_contested_qids
+            )
             dec_rec, _ = gov.raise_decision(
                 state,
                 category=DecisionCategory.DECISION_C,
-                summary=f"候选问题 {', '.join(unsettled_contested_qids)} 存在未经复现实验或全文引文证实的否证争议（CONTESTED_FATAL）。",
+                summary=f"候选问题 {tag_desc} 存在未经复现实验或全文引文证实的否证争议（CONTESTED_FATAL）。",
                 questions_for_pi=[
                     f"针对 {', '.join(unsettled_contested_qids)} 的识别与替代解释争议，是否安排补充核验或维持 HOLD？"
                 ],
@@ -4748,16 +7570,27 @@ class PhaseController:
                 question_ids=unsettled_contested_qids,
                 scheduler=self.scheduler,
             )
+            for p_d in state.get("pending_pi_decisions", []):
+                if isinstance(p_d, dict) and p_d.get("decision_id") == dec_rec.decision_id:
+                    p_d["contested_checks_by_question"] = structured_q_tags
+                    p_d["estimand_versions_by_question"] = structured_q_vers
             active_pending_ids.append(dec_rec.decision_id)
             artifacts.append("07_PI_DECISIONS/PENDING_DECISIONS.md")
 
-        # A-P1-21: Handle unanimous NO_NEW_QUESTION_KEEP (0 candidate questions) cleanly
-        if not state.get("candidate_questions") and any(
-            p.get("disposition") == "NO_NEW_QUESTION_KEEP" for p in self.ledgers.read_all("provenance")
+        # A-P1-21, B-P1-08 & C-P1-10: Record existing_study_verdict inside execution_disclosure even in mixed projects
+        exec_disc = state.setdefault("execution_disclosure", {})
+        active_cons_p8 = exec_disc.get("active_consolidation_id")
+        if any(
+            p.get("disposition") == "NO_NEW_QUESTION_KEEP"
+            and (not active_cons_p8 or p.get("consolidation_id") == active_cons_p8)
+            for p in self.ledgers.read_all("provenance")
         ):
-            state["existing_study_verdict"] = ExistingStudyVerdict.KEEP.value
+            exec_disc["existing_study_evaluated_first"] = True
+            exec_disc["existing_study_verdict"] = ExistingStudyVerdict.KEEP.value
 
-        if active_pending_ids and not state.get("running_tasks"):
+        self.scheduler.refresh_ready(state=state)
+        runnable_ready = [n for n in self.scheduler.nodes.values() if n.status == TaskStatus.READY.value]
+        if active_pending_ids and not state.get("running_tasks") and not runnable_ready:
             state["project_status"] = ProjectStatus.WAITING_FOR_PI.value
             exit_code = EXIT_WAITING_FOR_PI
             state["next_actions"] = [
@@ -4766,7 +7599,7 @@ class PhaseController:
         else:
             state["project_status"] = ProjectStatus.READY_FOR_DECISION.value
             exit_code = EXIT_OK
-            if state.get("existing_study_verdict") == ExistingStudyVerdict.KEEP.value and not state.get("candidate_questions"):
+            if exec_disc.get("existing_study_verdict") == ExistingStudyVerdict.KEEP.value and not state.get("candidate_questions"):
                 state["next_actions"] = [
                     "Discovery agents concluded 'No new question needed — KEEP existing design'; proceed with existing study or run 'handoff'."
                 ]
@@ -4783,74 +7616,292 @@ class PhaseController:
             exit_code,
             state,
             artifacts,
-            f"Synthesized {len(matrix_15_rows)} unblocked question(s) ({len(go_qids)} GO, {len(blocked_qids)} still waiting on PI).",
+            f"Synthesized {synthesized_count} unblocked question(s) ({len(go_qids)} GO, {len(blocked_qids)} still waiting on PI).",
         )
 
-    def _settled_decision_c_qids(self) -> set[str]:
-        settled: set[str] = set()
+    def _extract_decision_c_triples_from_record(
+        self,
+        dec: dict[str, Any],
+        cur_ver_by_q: dict[str, int],
+        *,
+        latest_rev_state_by_q: dict[str, int] | None = None,
+        allow_current_default: bool = False,
+    ) -> set[tuple[str, int, str]]:
+        """Extract exact per-question (qid, estimand_version, check_tag) associations without cross-product contamination (C-P1-21)."""
+        triples: set[tuple[str, int, str]] = set()
+        dec_ev = dec.get("estimand_version")
+        vers_by_q = dec.get("estimand_versions_by_question") if isinstance(dec.get("estimand_versions_by_question"), dict) else {}
+        checks_by_q = dec.get("contested_checks_by_question") if isinstance(dec.get("contested_checks_by_question"), dict) else {}
+        dec_srev = int(dec.get("state_revision") or 0)
+        summary_txt = str(dec.get("summary") or "")
+
+        # Parse scoped 'Q001[v1](C03)' or 'Q001(C03,C07)' tokens per question (never cross-multiplying across questions!)
+        parsed_by_q: dict[str, set[str]] = {}
+        parsed_ver_by_q: dict[str, int] = {}
+        for q_m, v_m, tags_blob in re.findall(r"\b(Q\d+)(?:\[v(\d+)\])?\s*\(([^)]+)\)", summary_txt):
+            q_tags = {f"C{int(cm):02d}" for cm in re.findall(r"\bC(0?[1-9]|10)\b", tags_blob)}
+            if q_tags:
+                parsed_by_q.setdefault(q_m, set()).update(q_tags)
+                if v_m:
+                    parsed_ver_by_q[q_m] = int(v_m)
+
+        qids_list = [str(q).strip() for q in (dec.get("question_ids") or []) if str(q).strip()]
+        global_tags: set[str] = set()
+        if len(qids_list) == 1 and not checks_by_q and not parsed_by_q:
+            global_tags = {f"C{int(m):02d}" for m in re.findall(r"\bC(0?[1-9]|10)\b", summary_txt)}
+            for ct in dec.get("contested_checks") or []:
+                c_i = _check_index_from_key(ct)
+                if c_i is not None:
+                    global_tags.add(f"C{c_i:02d}")
+
+        for q_str in qids_list:
+            q_tags_raw = checks_by_q.get(q_str)
+            if isinstance(q_tags_raw, list) and q_tags_raw:
+                eff_tags = {
+                    f"C{_check_index_from_key(t):02d}"
+                    for t in q_tags_raw
+                    if _check_index_from_key(t) is not None
+                }
+            elif q_str in parsed_by_q:
+                eff_tags = parsed_by_q[q_str]
+            else:
+                eff_tags = set(global_tags)
+            if not eff_tags:
+                continue
+
+            eff_ver: int | None = None
+            if q_str in vers_by_q and vers_by_q[q_str] is not None:
+                eff_ver = int(vers_by_q[q_str])
+            elif q_str in parsed_ver_by_q:
+                eff_ver = parsed_ver_by_q[q_str]
+            elif dec_ev is not None:
+                eff_ver = int(dec_ev)
+            elif allow_current_default or (
+                latest_rev_state_by_q is not None and dec_srev >= latest_rev_state_by_q.get(q_str, 0)
+            ):
+                eff_ver = cur_ver_by_q.get(q_str, 1)
+            if eff_ver is not None:
+                for ct_s in eff_tags:
+                    triples.add((q_str, eff_ver, ct_s))
+        return triples
+
+    def _settled_decision_c_triples(self, state: dict[str, Any]) -> set[tuple[str, int, str]]:
+        cur_pid = str(state.get("project_id") or "").strip()
+        latest_rev_state_by_q: dict[str, int] = {}
+        for er in self.ledgers.read_all("journal"):
+            if er.get("event_type") != "ESTIMAND_VERSION_BUMP":
+                continue
+            pld = er.get("payload") if isinstance(er.get("payload"), dict) else {}
+            er_pid = str(pld.get("project_id") or "").strip()
+            if cur_pid and er_pid and er_pid != cur_pid:
+                continue
+            q_er = str(pld.get("question_id") or "")
+            if q_er:
+                latest_rev_state_by_q[q_er] = max(
+                    latest_rev_state_by_q.get(q_er, 0),
+                    int(er.get("state_revision") or 0),
+                )
+        cur_ver_by_q = {
+            str(q.get("question_id")): int(q.get("estimand_version", 1))
+            for q in state.get("candidate_questions", [])
+            if q.get("question_id")
+        }
+        settled: set[tuple[str, int, str]] = set()
         for dec in self.ledgers.read_all("decisions"):
+            dec_pid = str(dec.get("project_id") or "").strip()
+            if cur_pid and dec_pid and dec_pid != cur_pid:
+                continue
             if (
                 str(dec.get("category", "")) == DecisionCategory.DECISION_C.value
                 and str(dec.get("status", "")).upper() in {"SETTLED", "RESOLVED", "RECORDED"}
             ):
-                for qid in dec.get("question_ids") or []:
-                    if qid:
-                        settled.add(str(qid))
+                settled |= self._extract_decision_c_triples_from_record(
+                    dec,
+                    cur_ver_by_q,
+                    latest_rev_state_by_q=latest_rev_state_by_q,
+                    allow_current_default=False,
+                )
         return settled
 
     def _questions_blocked_on_pi(self, state: dict[str, Any]) -> dict[str, str]:
+        cur_ver_by_q = {
+            str(q.get("question_id")): int(q.get("estimand_version", 1))
+            for q in state.get("candidate_questions", [])
+            if isinstance(q, dict) and q.get("question_id")
+        }
         blocked_map: dict[str, str] = {}
         for dec in state.get("pending_pi_decisions", []):
             if isinstance(dec, dict) and dec.get("status", "PENDING") == "PENDING":
                 did = str(dec.get("decision_id", ""))
+                vers_map = (
+                    dec.get("estimand_versions_by_question")
+                    if isinstance(dec.get("estimand_versions_by_question"), dict)
+                    else {}
+                )
+                scalar_ev = dec.get("estimand_version")
                 for qid in dec.get("question_ids", []):
-                    if qid:
-                        blocked_map[str(qid)] = did
+                    if not qid:
+                        continue
+                    q_s = str(qid)
+                    if q_s in vers_map and vers_map[q_s] is not None:
+                        if q_s in cur_ver_by_q and int(vers_map[q_s]) != cur_ver_by_q[q_s]:
+                            continue
+                    elif scalar_ev is not None and q_s in cur_ver_by_q and int(scalar_ev) != cur_ver_by_q[q_s]:
+                        continue
+                    blocked_map[q_s] = did
         for blk in state.get("blocked_tasks", []):
             if isinstance(blk, dict) and blk.get("reason") == "BLOCKED_ON_PI" and blk.get("question_id"):
-                blocked_map[str(blk["question_id"])] = str(blk.get("decision_id", ""))
+                q_b = str(blk["question_id"])
+                blk_ev = blk.get("estimand_version")
+                if blk_ev is not None and q_b in cur_ver_by_q and int(blk_ev) != cur_ver_by_q[q_b]:
+                    continue
+                blocked_map[q_b] = str(blk.get("decision_id", ""))
         return blocked_map
 
-    def _evaluate_question_hard_gates(self, q: dict[str, Any]) -> tuple[dict[str, str], str]:
-        if q.get("verdict") == CandidateVerdict.STOP.value or q.get("originality_status") == "SOLVED_IN_FULLTEXT":
+    def _evaluate_question_hard_gates(
+        self,
+        q: dict[str, Any],
+        *,
+        project_id: str | None = None,
+    ) -> tuple[dict[str, str], str]:
+        if q.get("estimand_recovery_incomplete") is True:
             return (
                 {
-                    "G1": GateStatus.FAIL.value,
+                    "G1": GateStatus.UNKNOWN.value,
                     "G2": GateStatus.UNKNOWN.value,
                     "G3": GateStatus.UNKNOWN.value,
-                    "G4": GateStatus.FAIL.value,
+                    "G4": GateStatus.UNKNOWN.value,
+                },
+                CandidateVerdict.HOLD.value,
+            )
+        cur_ev = int(q.get("estimand_version", 1))
+        fals_done = bool(q.get("falsification_completed")) and q.get("falsified_estimand_version") == cur_ev
+        raw_checks = q.get("falsification_checks") if isinstance(q.get("falsification_checks"), dict) else {}
+        fp_key = self._estimand_fatal_fingerprint(q, cur_ev, project_id=project_id)
+        lin_key = self._estimand_lineage_fatal_key(q, cur_ev, project_id=project_id)
+        all_j_fatals = self._load_journal_proven_fatals(project_id=project_id)
+        journal_fatals = {**(all_j_fatals.get(lin_key) or {}), **(all_j_fatals.get(fp_key) or {})}
+        state_proven = (
+            (q.get("proven_fatal_checks") or {}).get(str(cur_ev))
+            if isinstance(q.get("proven_fatal_checks"), dict)
+            else None
+        )
+        proven_for_ver: dict[str, Any] = {**journal_fatals, **(state_proven if isinstance(state_proven, dict) else {})}
+        checks: dict[str, Any] = dict(raw_checks) if (fals_done or proven_for_ver) else {}
+        if proven_for_ver:
+            for pk, pv in proven_for_ver.items():
+                if isinstance(pv, dict) and pv.get("outcome") == FalsificationCheckOutcome.FAIL_FATAL.value:
+                    checks[pk] = pv
+
+        # C-P1-22: On Phase 4 novelty STOP, keep unevaluated G1..G4 as UNKNOWN instead of fabricating G1/G4=FAIL
+        if q.get("originality_status") == "SOLVED_IN_FULLTEXT" or (
+            q.get("verdict") == CandidateVerdict.STOP.value and not fals_done and not proven_for_ver
+        ):
+            existing_gates = q.get("gates_g1_g4") if isinstance(q.get("gates_g1_g4"), dict) else {}
+            return (
+                {
+                    "G1": str(existing_gates.get("G1") or GateStatus.UNKNOWN.value),
+                    "G2": str(existing_gates.get("G2") or GateStatus.UNKNOWN.value),
+                    "G3": str(existing_gates.get("G3") or GateStatus.UNKNOWN.value),
+                    "G4": str(existing_gates.get("G4") or GateStatus.UNKNOWN.value),
                 },
                 CandidateVerdict.STOP.value,
             )
 
-        cur_ev = int(q.get("estimand_version", 1))
-        fals_done = bool(q.get("falsification_completed")) and q.get("falsified_estimand_version") == cur_ev
-        checks = q.get("falsification_checks") if fals_done and isinstance(q.get("falsification_checks"), dict) else {}
+        adjudicated_minor = {
+            str(x).strip().upper()
+            for x in (q.get("adjudicated_minor_limitations") or [])
+            if str(x).strip()
+        }
 
         def _check_to_gate(
-            check_keys: tuple[str, ...],
+            check_nums: tuple[int, ...],
             fallback_ok: bool,
             *,
-            forbid_not_applicable: tuple[str, ...] = (),
+            forbid_not_applicable_nums: tuple[int, ...] = (),
+            require_positive_pass: bool = True,
         ) -> str:
-            if not fals_done or not checks:
+            if not checks:
                 return GateStatus.UNKNOWN.value
-            outcomes = [str((checks.get(k) or {}).get("outcome", "CANNOT_DETERMINE")) for k in check_keys]
+            entries = [_lookup_phase7_check(checks, n) for n in check_nums]
+            outcomes = [
+                str(ent.get("outcome", "CANNOT_DETERMINE")) if isinstance(ent, dict) else "CANNOT_DETERMINE"
+                for ent in entries
+            ]
+            # B10 / C-P0-11: Proven FAIL_FATAL fails the gate immediately even if an intermediate re-audit timed out!
             if any(o == FalsificationCheckOutcome.FAIL_FATAL.value for o in outcomes):
                 return GateStatus.FAIL.value
+            if not fals_done:
+                return GateStatus.UNKNOWN.value
             if any(
                 o in {FalsificationCheckOutcome.CONTESTED_FATAL.value, FalsificationCheckOutcome.CANNOT_DETERMINE.value}
                 for o in outcomes
             ):
                 return GateStatus.UNKNOWN.value
-            # N6: Forbid NOT_APPLICABLE on core checks (e.g. C01), and require >=1 explicit PASS or MINOR_LIMITATION!
-            for f_key in forbid_not_applicable:
-                if str((checks.get(f_key) or {}).get("outcome", "")) == FalsificationCheckOutcome.NOT_APPLICABLE.value:
+
+            # C-P0-10: Forbid NOT_APPLICABLE on universal checks; require >=20-char applicability justification on domain checks;
+            # and hold un-adjudicated MINOR_LIMITATION as UNKNOWN so caveats cannot auto-promote to GO!
+            positive_count = 0
+            for c_num, ent, out_val in zip(check_nums, entries, outcomes):
+                if out_val == FalsificationCheckOutcome.PASS.value:
+                    positive_count += 1
+                elif out_val == FalsificationCheckOutcome.MINOR_LIMITATION.value:
+                    is_adj = bool(
+                        (isinstance(ent, dict) and ent.get("limitation_adjudicated") is True)
+                        or f"C{c_num:02d}" in adjudicated_minor
+                        or PHASE7_CHECK_NAMES_10[c_num - 1].upper() in adjudicated_minor
+                    )
+                    if not is_adj:
+                        return GateStatus.UNKNOWN.value
+                    positive_count += 1
+                elif out_val == FalsificationCheckOutcome.NOT_APPLICABLE.value:
+                    if c_num in forbid_not_applicable_nums:
+                        return GateStatus.UNKNOWN.value
+                    just_txt = (
+                        str(ent.get("applicability_justification") or ent.get("reason") or "").strip()
+                        if isinstance(ent, dict)
+                        else ""
+                    )
+                    just_low = just_txt.lower()
+                    evasive_na = bool(
+                        re.search(
+                            r"\b(?:not\s+examined|not\s+checked|not\s+evaluated|not\s+tested|unexamined|"
+                            r"skipped|did\s+not|have\s+not|haven't|unable|cannot|unknown|deferred|tbd|todo)\b",
+                            just_low,
+                        )
+                    )
+                    structural_g2_na_ok = True
+                    if c_num == 3 and not (isinstance(ent, dict) and ent.get("applicability_justified") is True):
+                        structural_g2_na_ok = bool(
+                            re.search(
+                                r"\b(?:non[\s\-]?ratio|no\s+ratio|no\s+product|no\s+shared\s+(?:operand|denominator|input|product)|"
+                                r"no\s+quotient|no\s+derived\s+index|no\s+algebraic\s+closure|"
+                                r"direct\s+(?:raw\s+)?measurement|single\s+measured\s+variable)\b",
+                                just_low,
+                            )
+                        )
+                    elif c_num == 6 and not (isinstance(ent, dict) and ent.get("applicability_justified") is True):
+                        structural_g2_na_ok = bool(
+                            re.search(
+                                r"\b(?:non[\s\-]?compositional|no\s+composition|no\s+community|no\s+species(?:\s+turnover)?|"
+                                r"no\s+taxonomic|monoculture|abiotic|single[\s\-]species|fixed\s+(?:individual\s+)?cohort)\b",
+                                just_low,
+                            )
+                        )
+                    is_just = bool(
+                        not evasive_na
+                        and structural_g2_na_ok
+                        and (
+                            (isinstance(ent, dict) and ent.get("applicability_justified") is True)
+                            or (len(just_txt) >= 20 and just_low not in {"n/a", "na", "not applicable", "none"})
+                        )
+                    )
+                    if not is_just:
+                        return GateStatus.UNKNOWN.value
+                else:
                     return GateStatus.UNKNOWN.value
-            if not any(
-                o in {FalsificationCheckOutcome.PASS.value, FalsificationCheckOutcome.MINOR_LIMITATION.value}
-                for o in outcomes
-            ):
+
+            if require_positive_pass and positive_count == 0:
                 return GateStatus.UNKNOWN.value
             return GateStatus.PASS.value if fallback_ok else GateStatus.UNKNOWN.value
 
@@ -4866,40 +7917,44 @@ class PhaseController:
         norm_ident = _normalize_identifiability(raw_ident_val)
 
         g1 = _check_to_gate(
-            ("C01_construct_indicator_estimand_fidelity",),
+            (1,),
             has_est,
-            forbid_not_applicable=("C01_construct_indicator_estimand_fidelity",),
+            forbid_not_applicable_nums=(1,),
+            require_positive_pass=True,
         )
+        # C-P0-10: If BOTH C03 and C06 are NOT_APPLICABLE (zero affirmative PASS checks), require explicit design-level g2_exempt_cleared!
         g2 = _check_to_gate(
-            (
-                "C03_algebraic_closure_and_shared_product_circularity",
-                "C06_compositional_turnover_vs_within_unit_process",
-            ),
+            (3, 6),
             True,
+            forbid_not_applicable_nums=(),
+            require_positive_pass=not (q.get("g2_exempt_cleared") is True),
         )
         g3 = (
             GateStatus.FAIL.value
             if norm_ident == "UNIDENTIFIABLE"
             else _check_to_gate(
-                (
-                    "C04_pseudoreplication_and_independent_error_sources",
-                    "C05_unmeasured_spatiotemporal_confounding_and_scale",
-                ),
+                (4, 5),
                 norm_ident == "IDENTIFIABLE",
+                forbid_not_applicable_nums=(4,),
+                require_positive_pass=True,
             )
         )
-        if not fals_done or not checks or len(checks) < len(PHASE7_CHECK_NAMES_10):
+        has_all_10 = sum(1 for n in range(1, 11) if _lookup_phase7_check(checks, n) is not None) == 10
+        g4_fatal_seen = any(
+            isinstance(_lookup_phase7_check(checks, n), dict)
+            and (_lookup_phase7_check(checks, n) or {}).get("outcome") == FalsificationCheckOutcome.FAIL_FATAL.value
+            for n in (2, 7, 8, 9, 10)
+        )
+        if g4_fatal_seen:
+            g4 = GateStatus.FAIL.value
+        elif not fals_done or not has_all_10:
             g4 = GateStatus.UNKNOWN.value
         else:
             g4 = _check_to_gate(
-                (
-                    "C02_dgp_selection_and_missingness_bias",
-                    "C07_auxiliary_assumptions_and_negative_control_unit",
-                    "C08_sensitivity_and_multiplicity_looks_accounting",
-                    "C09_equal_power_h0_or_abiotic_rival_sufficiency",
-                    "C10_sign_flip_vulnerability_scope_and_triviality",
-                ),
+                (2, 7, 8, 9, 10),
                 True,
+                forbid_not_applicable_nums=(8, 9),
+                require_positive_pass=True,
             )
 
         gates = {"G1": g1, "G2": g2, "G3": g3, "G4": g4}
@@ -4927,52 +7982,36 @@ class PhaseController:
         q: dict[str, Any],
         state: dict[str, Any],
     ) -> dict[str, str]:
-        """Populate D05..D15 without coordinator-invented qualitative merit scores (A-P1-15)."""
-        hold_status = state.get("reserved_validation_data", {}).get("status", HoldoutStatus.NONE.value)
-        pilot_status = str(q.get("pilot_screening_status") or "UNTESTED")
+        """Populate D05..D15 strictly in {LOW, MEDIUM, HIGH, UNKNOWN} backed by (project_id, qid, estimand_version) evidence (C-P1-22, R4-P1-2)."""
+        cur_pid = str(state.get("project_id") or "").strip()
+        qid = str(q.get("question_id") or "")
+        cur_ev = int(q.get("estimand_version", 1))
         supplied_diag = q.get("agent_diagnostics") if isinstance(q.get("agent_diagnostics"), dict) else {}
-        known_ev_ids = {
+        valid_ev_ids = {
             str(ev.get("record_id") or ev.get("claim_id"))
             for ev in self.ledgers.read_all("evidence")
             if (ev.get("record_id") or ev.get("claim_id"))
+            and (not cur_pid or not ev.get("project_id") or str(ev.get("project_id")) == cur_pid)
+            and str(ev.get("question_id") or "") == qid
+            and int(ev.get("estimand_version", cur_ev)) == cur_ev
         }
+        allowed_ratings = {"LOW", "MEDIUM", "HIGH"}
 
         def _agent_diag_or_unknown(col_key: str) -> str:
             raw_item = supplied_diag.get(col_key)
             if isinstance(raw_item, dict):
                 ev_refs = raw_item.get("evidence_ids") or []
                 val = str(raw_item.get("rating") or "").strip().upper()
-                if val and isinstance(ev_refs, list) and any(str(e) in known_ev_ids for e in ev_refs):
+                if (
+                    val in allowed_ratings
+                    and isinstance(ev_refs, list)
+                    and len(ev_refs) >= 1
+                    and all(str(e) in valid_ev_ids for e in ev_refs)
+                ):
                     return val
             return "UNKNOWN"
 
-        d11 = (
-            "SURVIVED_PILOT_SCREENING"
-            if pilot_status == "SURVIVED_PILOT_SCREENING"
-            else ("UNKNOWN" if pilot_status in {"", "UNTESTED", "EMITTED_UNEXECUTED"} else pilot_status)
-        )
-        d12 = (
-            "HOLDOUT_LOCKED"
-            if hold_status == HoldoutStatus.LOCKED.value
-            else ("EXTERNAL_REQUIRED" if hold_status == HoldoutStatus.NOT_FEASIBLE.value else str(hold_status or "UNKNOWN"))
-        )
-        return {
-            "D05_scientific_importance": _agent_diag_or_unknown("D05_scientific_importance"),
-            "D06_belief_revision_potential": _agent_diag_or_unknown("D06_belief_revision_potential"),
-            "D07_informative_null_mde": "SPECIFIED" if str(q.get("null_value_mde") or "").strip() else "UNKNOWN",
-            "D08_substantive_novelty_depth": (
-                "SCREENED_OPEN"
-                if q.get("originality_status") == "SCREENED_OPEN"
-                else ("SOLVED_IN_FULLTEXT" if q.get("originality_status") == "SOLVED_IN_FULLTEXT" else "UNKNOWN")
-            ),
-            "D09_hypothesis_wedge_strength": "SPECIFIED" if str(q.get("prediction_wedge") or "").strip() else "UNKNOWN",
-            "D10_error_source_replication": _agent_diag_or_unknown("D10_error_source_replication"),
-            "D11_pilot_control_robustness": d11,
-            "D12_confirmatory_availability": d12,
-            "D13_feasibility_reversibility": _agent_diag_or_unknown("D13_feasibility_reversibility"),
-            "D14_management_decision_leverage": _agent_diag_or_unknown("D14_management_decision_leverage"),
-            "D15_program_connectivity_context_only": "MEMORY_LINKED" if q.get("source") == "MEMORY" else "UNKNOWN",
-        }
+        return {col: _agent_diag_or_unknown(col) for col in DECISION_MATRIX_15_COLUMNS[6:-1]}
 
     # =========================================================================
     # END-TO-END AUTONOMOUS PIPELINE RUNNER (Phases 0 -> 8)
@@ -5045,7 +8084,8 @@ class PhaseController:
         else:
             start_idx = 0
 
-        # If Phase 8 already completed previously, check whether newly unblocked shortlisted questions need Phases 5-8
+        # If Phase 8 already completed previously, check whether newly unblocked shortlisted questions or Continuous cycle k+1 should run
+        limits_pre = BudgetLimits.from_dict(state.get("resource_usage", {}).get("limits") or {})
         if start_idx >= len(ordered_runners):
             blocked_now = self._questions_blocked_on_pi(state)
             needs_branch_resume = any(
@@ -5054,15 +8094,43 @@ class PhaseController:
                 and q.get("verdict") in {None, "PENDING"}
                 for q in state.get("candidate_questions", [])
             )
+            exec_disc_pre = state.setdefault("execution_disclosure", {})
+            has_pending_dec = any(
+                isinstance(d, dict) and d.get("status", "PENDING") == "PENDING"
+                for d in state.get("pending_pi_decisions", [])
+            )
+            can_advance_continuous_cycle = (
+                limits_pre.mode == "Continuous"
+                and not has_pending_dec
+                and not exec_disc_pre.get("continuous_stopped_no_gain")
+                and int(exec_disc_pre.get("continuous_no_gain_cycles", 0)) < max(1, int(limits_pre.max_continuous_no_gain_cycles))
+                and any(
+                    self._is_question_shortlisted(q)
+                    and q.get("question_id") not in blocked_now
+                    and q.get("verdict") in {CandidateVerdict.HOLD.value, CandidateVerdict.REFRAME.value, None, "PENDING"}
+                    for q in state.get("candidate_questions", [])
+                )
+            )
             if needs_branch_resume and (
                 stop_after_phase is None or phase_names.index(stop_after_phase) >= phase_names.index(PhaseId.PHASE_5_DISCUSSION.value)
             ):
                 start_idx = phase_names.index(PhaseId.PHASE_5_DISCUSSION.value)
-            else:
-                has_pending_dec = any(
-                    isinstance(d, dict) and d.get("status", "PENDING") == "PENDING"
-                    for d in state.get("pending_pi_decisions", [])
+            elif can_advance_continuous_cycle and (
+                stop_after_phase is None or phase_names.index(stop_after_phase) >= phase_names.index(PhaseId.PHASE_5_DISCUSSION.value)
+            ):
+                # C-P1-23: Autonomously advance Continuous mode to cycle k+1 with clean cycle-scoped budget counters!
+                r_use = state.setdefault("resource_usage", {})
+                prev_cyc = int(r_use.get("continuous_cycle_id", 1) or 1)
+                exec_disc_pre["lifetime_agent_calls_used"] = int(exec_disc_pre.get("lifetime_agent_calls_used", 0)) + int(
+                    r_use.get("agent_calls_used", 0)
                 )
+                r_use["continuous_cycle_id"] = prev_cyc + 1
+                r_use["agent_calls_used"] = 0
+                r_use["falsification_calls_used"] = 0
+                r_use["retries_used"] = 0
+                r_use["falsification_reserve_remaining"] = int(limits_pre.falsification_reserve_calls)
+                start_idx = phase_names.index(PhaseId.PHASE_5_DISCUSSION.value)
+            else:
                 code = (
                     EXIT_WAITING_FOR_PI
                     if (state.get("project_status") == ProjectStatus.WAITING_FOR_PI.value and has_pending_dec)
@@ -5084,20 +8152,151 @@ class PhaseController:
             cur_enum = PhaseId(cur) if cur in {e.value for e in PhaseId} else PhaseId.PHASE_8_SYNTHESIS
             return self._outcome(cur_enum, code, state, [], f"Already past {stop_after_phase} (at {cur}).")
 
+        # C-P1-23: Track per-question decision state & orchestration elapsed wall-clock time across cycles!
+        t_pipe_0 = time.monotonic()
+        wall_base = float((state.get("resource_usage") or {}).get("wall_clock_s", 0.0))
         last_out: dict[str, Any] = self._outcome(PhaseId.PHASE_0_INIT, EXIT_OK, state, [], "Ready.")
-        for phase_id_str, runner_fn in ordered_runners[start_idx:]:
-            last_out = runner_fn(state)
-            state = last_out["state"]
-            if last_out["exit_code"] != EXIT_OK:
-                return last_out
-            if state.get("project_status") in {
-                ProjectStatus.PAUSED.value,
-                ProjectStatus.BLOCKED.value,
-                ProjectStatus.FAILED.value,
-            }:
-                return last_out
-            if stop_after_phase == phase_id_str:
-                return last_out
+        cur_start_idx = start_idx
+        auto_cycles_executed = 0
+        max_auto_cycles = max(1, int(limits_pre.max_continuous_no_gain_cycles) + 6)
+
+        while True:
+            auto_cycles_executed += 1
+            prev_q_state = {
+                str(q.get("question_id")): (
+                    q.get("verdict"),
+                    q.get("pilot_screening_status"),
+                    q.get("confirmation_status"),
+                    int(q.get("estimand_version", 1)),
+                    len(
+                        (q.get("proven_fatal_checks") or {}).get(str(int(q.get("estimand_version", 1))), {})
+                        if isinstance(q.get("proven_fatal_checks"), dict)
+                        else {}
+                    ),
+                )
+                for q in state.get("candidate_questions", [])
+                if q.get("question_id")
+            }
+
+            for phase_id_str, runner_fn in ordered_runners[cur_start_idx:]:
+                t_ph = time.monotonic()
+                last_out = runner_fn(state)
+                state = last_out["state"]
+                ph_elapsed = max(0.0, time.monotonic() - t_ph)
+                r_u_now = state.setdefault("resource_usage", {})
+                r_u_now["wall_clock_s"] = round(
+                    max(float(r_u_now.get("wall_clock_s", 0.0)), wall_base + (time.monotonic() - t_pipe_0), ph_elapsed),
+                    4,
+                )
+                if last_out["exit_code"] != EXIT_OK:
+                    self.state_store.save(state)
+                    return last_out
+                if state.get("project_status") in {
+                    ProjectStatus.PAUSED.value,
+                    ProjectStatus.BLOCKED.value,
+                    ProjectStatus.FAILED.value,
+                }:
+                    self.state_store.save(state)
+                    return last_out
+                if stop_after_phase == phase_id_str:
+                    self.state_store.save(state)
+                    return last_out
+
+            # C-P1-23: Enforce Continuous-mode 2-cycle no-gain stop rule using both favorable AND adverse decision-changing evidence!
+            limits_now = BudgetLimits.from_dict(state.get("resource_usage", {}).get("limits") or {})
+            if (
+                limits_now.mode == "Continuous"
+                and limits_now.max_continuous_no_gain_cycles > 0
+                and state.get("current_phase") == PhaseId.PHASE_8_SYNTHESIS.value
+            ):
+                per_question_gain = False
+                for q in state.get("candidate_questions", []):
+                    qid_c = str(q.get("question_id") or "")
+                    if not qid_c:
+                        continue
+                    old_v, old_p, old_c, old_ev, old_pf_cnt = prev_q_state.get(qid_c, (None, None, None, 0, 0))
+                    new_v = q.get("verdict")
+                    new_ev = int(q.get("estimand_version", 1))
+                    new_pf_cnt = len(
+                        (q.get("proven_fatal_checks") or {}).get(str(new_ev), {})
+                        if isinstance(q.get("proven_fatal_checks"), dict)
+                        else {}
+                    )
+                    if new_v == CandidateVerdict.GO.value and old_v != CandidateVerdict.GO.value:
+                        per_question_gain = True
+                        break
+                    if (
+                        old_ev > 0
+                        and new_v in {CandidateVerdict.STOP.value, CandidateVerdict.REFRAME.value}
+                        and old_v not in {CandidateVerdict.STOP.value, CandidateVerdict.REFRAME.value}
+                    ):
+                        per_question_gain = True
+                        break
+                    if old_ev > 0 and new_pf_cnt > old_pf_cnt:
+                        per_question_gain = True
+                        break
+                    if (
+                        q.get("pilot_screening_status") == "SURVIVED_PILOT_SCREENING"
+                        and old_p != "SURVIVED_PILOT_SCREENING"
+                    ):
+                        per_question_gain = True
+                        break
+                    if (
+                        q.get("confirmation_status") == "CONFIRMED_WITHIN_SCOPE"
+                        and old_c != "CONFIRMED_WITHIN_SCOPE"
+                    ):
+                        per_question_gain = True
+                        break
+                    if old_ev > 0 and new_ev > old_ev:
+                        per_question_gain = True
+                        break
+
+                exec_disc = state.setdefault("execution_disclosure", {})
+                no_gain = 0 if per_question_gain else (int(exec_disc.get("continuous_no_gain_cycles", 0)) + 1)
+                exec_disc["continuous_no_gain_cycles"] = no_gain
+                if no_gain >= limits_now.max_continuous_no_gain_cycles:
+                    exec_disc["continuous_stopped_no_gain"] = True
+                    state["project_status"] = ProjectStatus.READY_FOR_DECISION.value
+                self.state_store.save(state)
+
+                has_pending_after = any(
+                    isinstance(d, dict) and d.get("status", "PENDING") == "PENDING"
+                    for d in state.get("pending_pi_decisions", [])
+                )
+                blocked_after = self._questions_blocked_on_pi(state)
+                unresolved_shortlisted = any(
+                    self._is_question_shortlisted(q)
+                    and q.get("question_id") not in blocked_after
+                    and q.get("verdict") in {CandidateVerdict.HOLD.value, CandidateVerdict.REFRAME.value, None, "PENDING"}
+                    for q in state.get("candidate_questions", [])
+                )
+                wall_left_after = float(limits_now.max_wall_clock_s) - float(
+                    (state.get("resource_usage") or {}).get("wall_clock_s", 0.0)
+                )
+                if (
+                    stop_after_phase is None
+                    and not exec_disc.get("continuous_stopped_no_gain")
+                    and not has_pending_after
+                    and unresolved_shortlisted
+                    and wall_left_after > 1.0
+                    and auto_cycles_executed < max_auto_cycles
+                ):
+                    r_use_nxt = state.setdefault("resource_usage", {})
+                    prev_cyc_n = int(r_use_nxt.get("continuous_cycle_id", 1) or 1)
+                    exec_disc["lifetime_agent_calls_used"] = int(exec_disc.get("lifetime_agent_calls_used", 0)) + int(
+                        r_use_nxt.get("agent_calls_used", 0)
+                    )
+                    r_use_nxt["continuous_cycle_id"] = prev_cyc_n + 1
+                    r_use_nxt["agent_calls_used"] = 0
+                    r_use_nxt["falsification_calls_used"] = 0
+                    r_use_nxt["retries_used"] = 0
+                    r_use_nxt["falsification_reserve_remaining"] = int(limits_now.falsification_reserve_calls)
+                    self.state_store.save(state)
+                    cur_start_idx = phase_names.index(PhaseId.PHASE_5_DISCUSSION.value)
+                    continue
+            else:
+                self.state_store.save(state)
+            break
         return last_out
 
     @staticmethod
@@ -5122,17 +8321,63 @@ class PhaseController:
         return "\n".join(lines) + "\n"
 
 
+def _check_index_from_key(raw_key: Any) -> int | None:
+    s = str(raw_key or "").strip()
+    m = re.match(r"^C(0?[1-9]|10)(?:_|$)", s, re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def _lookup_phase7_check(checks: dict[str, Any], check_num: int) -> dict[str, Any] | None:
+    if not isinstance(checks, dict):
+        return None
+    canonical = PHASE7_CHECK_NAMES_10[check_num - 1]
+    if isinstance(checks.get(canonical), dict):
+        return checks[canonical]
+    short_k = f"C{check_num:02d}"
+    if isinstance(checks.get(short_k), dict):
+        return checks[short_k]
+    alt_k = f"C{check_num}"
+    if isinstance(checks.get(alt_k), dict):
+        return checks[alt_k]
+    for k, val in checks.items():
+        if _check_index_from_key(k) == check_num and isinstance(val, dict):
+            return val
+    return None
+
+
 def _infer_unit_and_stem_from_colname(colname: str) -> tuple[str | None, str | None]:
+    # C-P2-02: Preserve case-sensitive SI prefixes (Mg vs mg) before lowercasing!
+    exact_case_suffixes = (
+        ("_Mg_m2_s", "Mg m-2 s-1"),
+        ("_mg_m2_s", "mg m-2 s-1"),
+        ("_Mg_ha", "Mg ha-1"),
+        ("_mg_ha", "mg ha-1"),
+        ("_Mg_kg", "Mg kg-1"),
+        ("_mg_kg", "mg kg-1"),
+        ("_Mg_L", "Mg L-1"),
+        ("_Mg_l", "Mg L-1"),
+        ("_mg_L", "mg L-1"),
+        ("_mg_l", "mg L-1"),
+    )
+    for csuf, cunit in exact_case_suffixes:
+        if colname.endswith(csuf) and len(colname) > len(csuf):
+            return cunit, colname[: -len(csuf)]
     low = colname.lower()
     suffix_map = (
+        ("_umol_m2_s", "umol m-2 s-1"),
+        ("_mmol_m2_s", "mmol m-2 s-1"),
+        ("_nmol_m2_s", "nmol m-2 s-1"),
+        ("_mg_m2_s", "mg m-2 s-1"),
+        ("_g_m2_s", "g m-2 s-1"),
         ("_mmol_kg", "mmol kg-1"),
         ("_umol_kg", "umol kg-1"),
+        ("_mg_kg", "mg kg-1"),
         ("_degc", "degC"),
         ("_g_cm3", "g cm-3"),
         ("_g_kg", "g kg-1"),
         ("_mg_l", "mg L-1"),
-        ("_mg_ha", "Mg ha-1"),
-        ("_m2_s", "umol m-2 s-1"),
         ("_pct", "%"),
         ("_mm", "mm"),
         ("_cm", "cm"),
@@ -5236,26 +8481,52 @@ def _strip_numeric_lines_fallback(brief_text: str) -> str:
 
 
 def _normalize_identifiability(raw: Any) -> str:
-    """Return IDENTIFIABLE only on unnegated exact positive verdict; negated forms -> UNIDENTIFIABLE (B2)."""
+    """Return IDENTIFIABLE only on unnegated, unconditional positive verdicts; qualifying/negated forms fail closed (NEW-P1-04)."""
     txt = str(raw or "").strip()
     if not txt:
         return "UNKNOWN"
-    low = re.sub(r"\s+", " ", txt.lower()).strip(" .;,")
-    if not low or "|" in low or low in {"unknown", "cannot_determine", "cannot determine", "tbd", "n/a"}:
+    low = re.sub(r"[\s_]+", " ", txt.lower()).strip(" .;,")
+    if not low or "|" in low or low in {"unknown", "cannot determine", "tbd", "n/a"}:
         return "UNKNOWN"
     if re.fullmatch(r"(?:structurally\s+and\s+practically\s+)?identifiable|pass", low):
         return "IDENTIFIABLE"
-    if re.search(
-        r"\b(?:unidentifiable|non[\s_\-]?identifiable|not|no|neither|nor|never|cannot|can't|hardly|barely|"
-        r"inseparable|confounded|fail|failed|lack|lacks|without|impossible|insufficient)\b",
+    # Strip benign protective clauses ('without additional assumptions', 'no further sampling is needed', etc.) before failure scan
+    scrubbed = re.sub(
+        r"\b(?:without|no|zero|free\s+of|absence\s+of|needs?\s+no|requires?\s+no)\s+"
+        r"(?:any\s+|additional\s+|unmeasured\s+|strong\s+|extra\s+|further\s+|obvious\s+|detected\s+|external\s+|auxiliary\s+|new\s+)*"
+        r"(?:assumptions?|confounding|confounders?|collinearity|bias|leakage|pseudoreplication|ambiguity|circularity|"
+        r"measurements?|data|sampling|samples?|observations?|variables?|predictors?|proxies|covariates?|controls?|"
+        r"calibration|instruments?|tracers?|assays?|replicates?|experiments?|trials?|manipulations?)"
+        r"(?:\s+(?:are|is|were|was))?"
+        r"(?:\s+(?:detected|found|present|observed|needed|required|necessary))?\b",
+        " ",
         low,
+    )
+    scrubbed = re.sub(r"\s+", " ", scrubbed).strip(" .;,")
+    if re.fullmatch(r"(?:structurally\s+and\s+practically\s+)?identifiable|pass", scrubbed):
+        return "IDENTIFIABLE"
+    if re.search(
+        r"\b(?:unidentifiable|non[\s\-]?identifiable|not|no|neither|nor|never|cannot|can't|hardly|barely|"
+        r"inseparable|confounded|fail|failed|lack|lacks|without|impossible|insufficient)\b",
+        scrubbed,
     ):
         return "UNIDENTIFIABLE"
     if re.search(
-        r"\b(?:identifiable|practically[\s_\-]?limited|conditional|partially|limited|uncertain|only\s+if|if\s+)\b",
-        low,
+        r"\b(?:only\s+if|if\s+|conditional|partially|practically[\s\-]?limited|limited|uncertain|assuming|provided|"
+        r"requires?|subject\s+to|contingent\s+(?:on|upon)|depend(?:ent|ing)\s+(?:on|upon)|given\b|pending\b|"
+        r"after\b|once\b|following\b|upon\b|when\b|in\s+theory|in\s+principle|theoretically|"
+        r"under\s+(?:the\s+)?assumption|up\s+to\b|unless\b|"
+        r"with\s+(?:auxiliary|additional|external|independent|extra|further|new|supplementary))\b",
+        scrubbed,
     ):
         return "CONDITIONAL"
+    if re.fullmatch(
+        r"(?:structurally\s+and\s+practically\s+)?identifiable"
+        r"(?:\s+(?:in|on|from|across|within)\s+(?:this|the|current|discovery|observed|existing|present|available)?\s*"
+        r"(?:data|dataset|study|design|blocks?|sites?|plots?|units?|sample|partition|panel))?",
+        scrubbed,
+    ):
+        return "IDENTIFIABLE"
     return "UNKNOWN"
 
 
@@ -5296,6 +8567,9 @@ def _extract_markdown_kv_fields(body: str) -> dict[str, Any]:
         "informative null mde": "null_value_mde",
         "null_value_mde": "null_value_mde",
         "mde": "null_value_mde",
+        "protected lanes": "protected_lanes",
+        "protected_lanes": "protected_lanes",
+        "lanes": "protected_lanes",
         "strongest reason not to pursue": "strongest_reason_not_to_pursue",
         "strongest_reason_not_to_pursue": "strongest_reason_not_to_pursue",
         "split_from": "split_from",
@@ -5309,7 +8583,11 @@ def _extract_markdown_kv_fields(body: str) -> dict[str, Any]:
         if m:
             raw_k = re.sub(r"\s+", " ", m.group(1).strip().lower())
             val = m.group(2).strip().strip("`").strip()
-            if val.startswith("<") and val.endswith(">"):
+            if (val.startswith("<") and val.endswith(">")) or (
+                val.startswith("[")
+                and val.endswith("]")
+                and not (raw_k in {"protected lanes", "protected_lanes", "lanes"} and ('"' in val or "'" in val))
+            ):
                 continue
             if raw_k in key_aliases and val:
                 fields[key_aliases[raw_k]] = val
@@ -5388,9 +8666,40 @@ def _normalize_parsed_idea_dict(
     raw_ident_str = str(item.get("identifiability") or "").strip()
 
     lanes_raw = item.get("protected_lanes") or []
+    if isinstance(lanes_raw, str):
+        lr_strip = lanes_raw.strip()
+        if lr_strip.startswith("[") and lr_strip.endswith("]"):
+            try:
+                decoded_lanes = json.loads(lr_strip)
+                lanes_seq = [str(x).strip() for x in decoded_lanes if str(x).strip()] if isinstance(decoded_lanes, list) else []
+            except json.JSONDecodeError:
+                lanes_seq = [s.strip().strip("\"'") for s in re.split(r"[,;|]+", lr_strip.strip("[]")) if s.strip().strip("\"'")]
+        else:
+            lanes_seq = [s.strip().strip("\"'") for s in re.split(r"[,;|]+", lr_strip) if s.strip().strip("\"'")]
+    elif isinstance(lanes_raw, (list, tuple, set)):
+        lanes_seq = [str(x).strip() for x in lanes_raw if str(x).strip()]
+    else:
+        lanes_seq = []
+    preserved_lanes: list[str] = []
+    for ln_item in lanes_seq:
+        ln_u = re.sub(r"[\s\-]+", "_", ln_item.upper()).strip("_")
+        if ln_u in {
+            "CONTESTED",
+            "CONTESTED_OR_HIGH_RISK_HIGH_REWARD",
+            "HIGH_RISK_HIGH_REWARD",
+            "HIGH_RISK",
+            "HIGH_RISK_OR_SPARK",
+            "INFORMATIVE_NULL",
+            "SPARK",
+        } and ln_u not in preserved_lanes:
+            preserved_lanes.append(ln_u)
+    if item.get("contested") is True and "CONTESTED" not in preserved_lanes:
+        preserved_lanes.append("CONTESTED")
+    if item.get("informative_null") is True and "INFORMATIVE_NULL" not in preserved_lanes:
+        preserved_lanes.append("INFORMATIVE_NULL")
     high_risk = bool(
         item.get("high_risk", raw_mat == MaturityTier.SPARK.value)
-        or any("HIGH_RISK" in str(ln).upper() for ln in (lanes_raw if isinstance(lanes_raw, list) else []))
+        or any("HIGH_RISK" in ln or "CONTESTED" in ln for ln in preserved_lanes)
     )
 
     return {
@@ -5407,6 +8716,10 @@ def _normalize_parsed_idea_dict(
         "independent_unit": ind_unit,
         "estimand": estimand,
         "mechanism": mechanism,
+        "construct": str(item.get("construct") or "").strip(),
+        "mechanism_class": str(item.get("mechanism_class") or "").strip(),
+        "study_design_class": str(item.get("study_design_class") or "").strip(),
+        "estimand_generic": str(item.get("estimand_generic") or "").strip(),
         "null_hypothesis_h0": h0_text,
         "competing_explanations": competing_exps,
         "competing_hypotheses": hyps,
@@ -5417,6 +8730,7 @@ def _normalize_parsed_idea_dict(
         "mvt_and_negative_control": mvt,
         "negative_control": nc_raw,
         "null_value_mde": null_mde,
+        "protected_lanes": preserved_lanes,
         "strongest_reason_not_to_pursue": str(item.get("strongest_reason_not_to_pursue") or "").strip(),
         "high_risk": high_risk,
     }
@@ -5443,19 +8757,60 @@ def _try_extract_json_dict(raw_text: str) -> dict[str, Any] | None:
     return None
 
 
+def _try_extract_fenced_or_whole_json_dict(raw_text: str) -> dict[str, Any] | None:
+    """Extract JSON dict ONLY from fenced code blocks or whole-response JSON, ignoring quoted inline `{...}` in prose (C-P1-15)."""
+    decoder = json.JSONDecoder()
+    for fmatch in re.finditer(r"```[A-Za-z0-9_-]*\s*(.*?)\s*```", raw_text, re.DOTALL):
+        snippet = fmatch.group(1).strip()
+        if snippet.startswith("{"):
+            try:
+                obj, end_idx = decoder.raw_decode(snippet)
+                if isinstance(obj, dict) and not snippet[end_idx:].strip():
+                    return obj
+            except json.JSONDecodeError:
+                continue
+    stripped = raw_text.strip()
+    if stripped.startswith("{"):
+        try:
+            obj, end_idx = decoder.raw_decode(stripped)
+            if isinstance(obj, dict) and not stripped[end_idx:].strip():
+                return obj
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
 def _parse_debate_turn(raw_text: str, default_role: str = "ADVOCATE") -> dict[str, Any]:
     del default_role
-    obj = _try_extract_json_dict(raw_text)
-    if isinstance(obj, dict):
-        return _normalize_turn_dict(obj)
+    labeled_hits = [
+        m.upper()
+        for m in re.findall(
+            r"(?m)^\s*(?:[-*+]\s*)?\*{0,2}(?:MY[_\s]+)?(?:STANCE|POSITION)\*{0,2}\s*[:=\-]\s*`?\*?\*?(SUPPORTS|OPPOSES|CONDITIONAL|UNIDENTIFIABLE)\b",
+            raw_text,
+            re.IGNORECASE,
+        )
+    ]
+    distinct_labeled = set(labeled_hits)
+    line_stance: str | None = labeled_hits[0] if len(distinct_labeled) == 1 else None
+    had_line_conflict = len(distinct_labeled) > 1
 
-    # N5: Return stance=None when no explicit valid stance token exists (never fabricate role-based stance!)
-    m_st = re.search(r"\b(SUPPORTS|OPPOSES|CONDITIONAL|UNIDENTIFIABLE)\b", raw_text)
-    ev_ids = re.findall(r"\bEV\d{3,5}\b", raw_text)
+    obj = _try_extract_fenced_or_whole_json_dict(raw_text)
+    if isinstance(obj, dict):
+        norm_d = _normalize_turn_dict(obj)
+        if had_line_conflict or (line_stance is not None and norm_d["stance"] is not None and norm_d["stance"] != line_stance):
+            norm_d["stance"] = None
+        elif norm_d["stance"] is None and line_stance is not None:
+            norm_d["stance"] = line_stance
+        return norm_d
+
+    # N5 & C-P1-15: Require unambiguous line-anchored respondent STANCE:/POSITION: header (never match mid-sentence quoted JSON/prose!)
+    stance_val: str | None = None if had_line_conflict else line_stance
+
+    ev_ids = re.findall(r"\bEV[_-]?\d{3,6}\b", raw_text)
     m_def = re.search(r"LOGICAL_DEFECT\s*[:\-]\s*(.+)", raw_text, re.IGNORECASE)
     m_tst = re.search(r"(?:DISCRIMINATING_TEST|MVT)\s*[:\-]\s*(.+)", raw_text, re.IGNORECASE)
     return {
-        "stance": m_st.group(1) if m_st else None,
+        "stance": stance_val,
         "evidence_ids": sorted(set(ev_ids)),
         "logical_defect": m_def.group(1).strip() if m_def else "",
         "discriminating_test": m_tst.group(1).strip() if m_tst else "",

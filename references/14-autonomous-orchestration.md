@@ -25,13 +25,13 @@ Load this module when the user explicitly authorizes a multi-phase autonomous pr
 **Phase 1. Audit data, holdout first.** The order is mandatory:
 
 1. Inventory files. Extract design facts only from protocols and quarantine any conclusions.
-2. Map sampling units and join keys. When unit count permits, split a holdout by independent unit across **all** linked tables; otherwise record `NOT_FEASIBLE`.
-3. Profile the discovery partition only. Withhold unsplittable shared files or mark them exposed.
-4. Build `FACTS_ONLY_BRIEF.md` from an allow-list: design facts, univariate and algebraic structure, provenance and unknowns. Exclude outcome–predictor correlations, causal prose and anomaly verdicts. Raw departures are listed, not classified.
+2. Map sampling units and join keys via `--structure-only` (which suppresses unapproved distinct counts, whole-row duplicates, and raw `.xlsx` formula literals/examples). When unit count permits, split a holdout by independent unit across **all** linked tables; otherwise record `NOT_FEASIBLE`.
+3. Profile the discovery partition only. Never pass unrestricted pre-split profiles into proposal packets or visible reports; withhold unsplittable shared files or mark them exposed.
+4. Build `FACTS_ONLY_BRIEF.md` from an allow-list: design facts, discovery-partition univariate and algebraic structure, provenance and unknowns. Exclude outcome–predictor correlations, causal prose and anomaly verdicts. Raw departures are listed, not classified.
 
 **Phase 2. Propose blind.** Each available model receives the same packet and completes [independent-discovery-12.md](../templates/independent-discovery-12.md). "No new question needed" is a valid answer. `FREEZE_MANIFEST.json` stores SHA-256 hashes, and no cross-reading starts until the cycle closes. A model that returns later files an addendum; it does not reopen the cycle. Record isolation honestly: a separate context that could still read files is not fully isolated.
 
-**Phase 3. Merge without voting.** Merge ideas only when the independent unit, estimand and discriminating prediction match; keep different mechanisms as separate hypotheses. Every source idea must map to a candidate, a `SPLIT_FROM` link or a `KEEP` record. Omit `proposer_count` from matrices and packets: models share training data, so convergence prompts an audit. Unshortlisted ideas become `HOLD: BUDGET`, and a `SPARK` is not rejected for being incomplete.
+**Phase 3. Merge without voting (`D28`).** Merge ideas only when the independent unit, estimand and discriminating prediction wedge all match; preserve different mechanisms as separate hypotheses (grouped as an explicit observational-equivalence set when current contrasts cannot separate them, naming the added observation needed). Every source idea must map to a candidate, a `SPLIT_FROM` link or a `KEEP` record. Omit `proposer_count` from matrices and packets: models share training data, so convergence prompts an audit. Unshortlisted ideas become `HOLD: BUDGET`, and a `SPARK` is not rejected for being incomplete.
 
 **Phase 4. Search the literature.** Search three registers: the subfield, an adjacent quantitative discipline and the plain physical or biological process. Add a reverse search that tries to show the idea is already answered.
 
@@ -46,7 +46,7 @@ Load this module when the user explicitly authorizes a multi-phase autonomous pr
 - Core: `TEST_ID`, `QUESTION_ID`, `HYPOTHESIS`, `COMPETING_EXPLANATIONS`, `EXPECTED_OBSERVATIONS`, `PRIMARY_METRIC`, `DATA_REQUIREMENTS`, `NEGATIVE_CONTROL`, `VALIDATION_DESIGN`, `RESOURCE_COST`, `STOP_CONDITION`.
 - Custody: `PARENT_TEST_ID`, `PARTITION`, `ESTIMAND_VERSION`, `DECISION_RULE`.
 
-Order pilots from algebra and closure, to turnover decomposition, to simulation under the real sampling hierarchy, to an empirical check. A negative control names its target threat, the unit permuted or compared, and the expected signature. Do not shuffle rows when plots, sites or animals are the independent units. Log every run, including failures and nulls.
+Order pilots from algebra and closure, to turnover decomposition, to simulation under the real sampling hierarchy, to an empirical check. A negative control names its target threat, the unit permuted or compared, and the expected signature. Do not shuffle rows when plots, sites or animals are the independent units, and never reuse the tabular profiler's single descriptive shuffle as a scientific negative-control test. Log every run, including failures and nulls.
 
 The highest pilot label is `SURVIVED_PILOT_SCREENING`. `CONFIRMED_WITHIN_SCOPE` requires `may_confirm`, for `PRE-DATA` and `POST-DATA` questions alike: a plan fixed before the run, the current estimand version, an identifiable estimand, an unseen `holdout` or `independent` partition, an error-source check and a supporting result. Opening the holdout needs `Decision F`, a registered question family and a multiplicity rule. It opens once and is then permanently `SPENT`.
 
@@ -74,7 +74,18 @@ The highest pilot label is `SURVIVED_PILOT_SCREENING`. `CONFIRMED_WITHIN_SCOPE` 
 | `G3` | Structural and practical identifiability |
 | `G4` | Survival of Phase 7 fatal falsification |
 
-Return `GO`, `REFRAME`, `HOLD` or `STOP`. `GO` requires an explicit `PASS` on all four; `UNKNOWN` leads to `HOLD`. Rate the other dimensions `LOW`, `MEDIUM`, `HIGH` or `UNKNOWN`, with no total score. One question waiting on the PI does not delay another.
+Return `GO`, `REFRAME`, `HOLD` or `STOP`. `GO` requires an explicit `PASS` on all four; `UNKNOWN` leads to `HOLD`. Rate **all eleven** diagnostic columns (`D05`–`D15`) exclusively with the locked qualitative vocabulary `LOW`, `MEDIUM`, `HIGH` or `UNKNOWN` (`§3.4`), with **no weighted composite total** (`D01`, unlike [module 13](13-reframing-triage-and-decisions.md)'s optional single-agent scaffold). Every substantive rating (`LOW`, `MEDIUM` or `HIGH`) across `D05`–`D15` requires cited evidence-ledger IDs (`evidence_ids`; record `UNKNOWN` when verified evidence is absent; retain machine-readable ledger statuses such as `HOLDOUT_LOCKED` or `SURVIVED_PILOT_SCREENING` as supporting facts), and `D15` is context-only and strictly forbidden in ranking or gating (`D40`):
+
+| Column | Locked `LOW/MEDIUM/HIGH/UNKNOWN` Assessment (+ Supporting Fact) | Column | Locked `LOW/MEDIUM/HIGH/UNKNOWN` Assessment (+ Supporting Fact) |
+|---|---|---|---|
+| `D05_scientific_importance` | Scientific importance (evidence ID required) | `D11_pilot_control_robustness` | Phase 6 premise & control robustness (fact: pilot status, max `SURVIVED_PILOT_SCREENING`) |
+| `D06_belief_revision_potential` | Belief-revision potential (evidence ID required) | `D12_confirmatory_availability` | Confirmatory validation availability (`holdout` / external; fact: `HOLDOUT_LOCKED` / `EXTERNAL_REQUIRED`) |
+| `D07_informative_null_mde` | Informative null-result value (`MDE`; fact: bounds/MDE specified) | `D13_feasibility_reversibility` | Practical feasibility, cost & reversibility (evidence ID required) |
+| `D08_substantive_novelty_depth` | Substantive novelty & verified reading depth (fact: `SCREENED_OPEN` / `SOLVED_IN_FULLTEXT`) | `D14_management_decision_leverage` | Real-world / management decision leverage & field/ethical safety (evidence ID required) |
+| `D09_hypothesis_wedge_strength` | Competing-hypothesis wedge strength vs uncertainty (evidence ID required) | `D15_program_connectivity_context_only` | Long-term program connectivity (fact: `MEMORY_LINKED`; **context only; never rank on `D15`**) |
+| `D10_error_source_replication` | Independent error-source replication & data adequacy (evidence ID required) | | |
+
+One question waiting on the PI does not delay another.
 
 **Phase 9. Freeze and hand off.** Complete `RESEARCH_DESIGN_v01.md` from [research-design-24.md](../templates/research-design-24.md). Later edits create `v02`. Each figure bundle holds six files: `figure.png` or `figure.svg`, `data.csv`, `plot.py`, `caption.md`, `statistics.csv` and `conclusion.md`. `RESEARCH_HANDOFF.zip` is allow-listed and privacy-scanned; it excludes raw data, internal state and private memory.
 
@@ -120,7 +131,7 @@ Support commands: `doctor` checks tools without billable calls; `submit` ingests
 
 ## Long-Term Research Memory
 
-Memory is off until the PI opts in. It is stored outside the data folder and kept out of version control. Its nine tables are `research_assets`, `scientific_questions`, `rejected_hypotheses`, `unresolved_anomalies`, `research_opportunities`, `mechanism_library`, `data_gaps`, `personal_decisions` and `cross_project_connections`.
+Memory is off until the PI opts in. Store it outside the data folder and keep it out of version control (default `_RESEARCH_DISCOVERY/`, `*__discovery/` and `_LONG_TERM_MEMORY/` are Git-ignored; add an explicit `.gitignore` rule before placing any custom `--memory-dir` or `--workspace` inside a repository). Its nine tables are `research_assets`, `scientific_questions`, `rejected_hypotheses`, `unresolved_anomalies`, `research_opportunities`, `mechanism_library`, `data_gaps`, `personal_decisions` and `cross_project_connections`.
 
 - **After the freeze only.** Startup matches go to the PI, never into the brief or blind packets. After the freeze they enter as `source: MEMORY`, without priority. A host that saw matches earlier is at least `PARTIAL`.
 - **Match on requirements.** Construct, verified units, independent unit, sample size and grain must all fit. A shared column name is not a match.

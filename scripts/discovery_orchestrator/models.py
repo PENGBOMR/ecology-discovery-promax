@@ -217,6 +217,14 @@ class ConsentTier(str, Enum):
     ROW_LEVEL = "ROW_LEVEL"
 
 
+CONSENT_TIER_RANK: dict[str, int] = {
+    ConsentTier.NONE.value: 0,
+    ConsentTier.BRIEF_ONLY.value: 1,
+    ConsentTier.BRIEF_AND_AGGREGATES.value: 2,
+    ConsentTier.ROW_LEVEL.value: 3,
+}
+
+
 class ExposureStatus(str, Enum):
     COLD = "COLD"
     PARTIAL = "PARTIAL"
@@ -371,6 +379,7 @@ class BudgetLimits:
     max_retries: int = 1
     exploration_freeze_fraction: float = 0.80
     paid_api_allowed: bool = False
+    max_continuous_no_gain_cycles: int = 2
 
     @classmethod
     def for_mode(cls, mode: str | ExecutionMode) -> BudgetLimits:
@@ -540,10 +549,13 @@ class AgentResult:
     file_reach: str
     raw_stdout_path: str | None = None
     raw_stderr_path: str | None = None
+    raw_stdout_sha256: str | None = None
+    raw_stderr_sha256: str | None = None
     duration_s: float = 0.0
     cost_usd: float = 0.0
     usage: dict[str, Any] = field(default_factory=dict)
     error_detail: str | None = None
+    attempts: int = 1
 
     @property
     def succeeded(self) -> bool:
@@ -712,6 +724,19 @@ class ConfirmationCheckResult:
     test_id: str
     partition: str
     estimand_version: int
+    plan_revision: int | None = None
+    run_revision: int | None = None
+    script_sha256: str | None = None
+    decision_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        return {k: v for k, v in d.items() if v is not None or k in {
+            "permitted",
+            "label",
+            "failed_checks",
+            "question_id",
+            "test_id",
+            "partition",
+            "estimand_version",
+        }}

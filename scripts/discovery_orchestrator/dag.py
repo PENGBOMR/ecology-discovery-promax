@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,7 @@ from .models import (
     BudgetLimits,
     DAGNode,
     ExecutionMode,
+    PhaseId,
     TaskStatus,
     sha256_text,
 )
@@ -20,6 +22,29 @@ _TERMINAL_DONE_STATUSES = {
     TaskStatus.SUCCEEDED.value,
     TaskStatus.ABSENT_RECORDED.value,
 }
+
+_DAG_PHASE_ORDER: dict[str, int] = {
+    PhaseId.PHASE_0_INIT.value: 0,
+    PhaseId.PHASE_1_DATA_AUDIT.value: 1,
+    PhaseId.PHASE_2_INDEPENDENT_DISCOVERY.value: 2,
+    PhaseId.PHASE_3_CONSOLIDATION.value: 3,
+    PhaseId.PHASE_4_LITERATURE.value: 4,
+    PhaseId.PHASE_5_DISCUSSION.value: 5,
+    PhaseId.PHASE_6_PILOT.value: 6,
+    PhaseId.PHASE_7_FALSIFICATION.value: 7,
+    PhaseId.PHASE_8_SYNTHESIS.value: 8,
+    PhaseId.PHASE_9_HANDOFF.value: 9,
+}
+
+
+def _parse_dag_phase_order(phase_str: str) -> int:
+    clean = str(phase_str or "").strip()
+    if clean in _DAG_PHASE_ORDER:
+        return _DAG_PHASE_ORDER[clean]
+    m = re.match(r"^P(?:HASE_?)?(\d+)\b", clean, re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    return 0
 
 
 def make_cache_key(
@@ -77,8 +102,12 @@ class DAGScheduler:
         if self.workspace_root is not None and not nodes:
             self._load_persisted_if_present(self.workspace_root)
 
-        for node in nodes or []:
-            self.add_node(node)
+        if nodes:
+            for node in nodes:
+                if node.task_id not in self.nodes:
+                    self._order.append(node.task_id)
+                self.nodes[node.task_id] = node
+            self.save_to_workspace()
 
     @classmethod
     def load_from_workspace(cls, workspace_root: Path) -> DAGScheduler:
@@ -113,28 +142,181 @@ class DAGScheduler:
                 self.settled_decisions.add(str(rec["decision_id"]))
 
     def _load_persisted_if_present(
-        self, workspace_root: Path, *, overwrite_existing: bool = True
+        self,
+        workspace_root: Path,
+        *,
+        overwrite_existing: bool = True,
+        recover_running: bool = False,
     ) -> None:
+        """Load persisted DAG graph atomically in memory without mutating active RUNNING nodes on read (B-P1-14)."""
         self._seed_settled_from_ledger(workspace_root)
         dpath = self._dag_file(workspace_root)
         if dpath is None or not dpath.is_file():
             return
         try:
             payload = json.loads(dpath.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return
-        for s_id in payload.get("settled_decisions", []):
-            if s_id:
-                self.settled_decisions.add(str(s_id))
-        for raw_n in payload.get("nodes", []):
-            if isinstance(raw_n, dict) and raw_n.get("task_id"):
-                tid = str(raw_n["task_id"])
-                if not overwrite_existing and tid in self.nodes:
-                    continue
-                node = DAGNode.from_dict(raw_n)
-                if node.status == TaskStatus.RUNNING.value:
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Corrupted or unreadable persisted DAG state '{dpath}': {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ValueError(f"Persisted DAG state '{dpath}' must be a JSON object.")
+
+        raw_settled = payload.get("settled_decisions", [])
+        if not isinstance(raw_settled, list):
+            raise ValueError(f"Persisted DAG 'settled_decisions' in '{dpath}' must be a JSON array.")
+        loaded_settled: set[str] = {str(s_id) for s_id in raw_settled if s_id}
+
+        raw_nodes = payload.get("nodes", [])
+        if isinstance(raw_nodes, dict):
+            raw_nodes_seq = list(raw_nodes.values())
+        elif isinstance(raw_nodes, list):
+            raw_nodes_seq = raw_nodes
+        else:
+            raise ValueError(f"Persisted DAG 'nodes' in '{dpath}' must be a JSON array or object.")
+
+        loaded_nodes: dict[str, DAGNode] = {}
+        loaded_order: list[str] = []
+        needs_running_recovery_write = False
+        valid_task_statuses = {s.value for s in TaskStatus}
+        for idx, raw_n in enumerate(raw_nodes_seq):
+            if not isinstance(raw_n, dict) or not str(raw_n.get("task_id") or "").strip():
+                raise ValueError(f"Malformed DAG node entry at index {idx} in '{dpath}'.")
+            tid = str(raw_n["task_id"]).strip()
+            if tid in loaded_nodes:
+                raise ValueError(f"Duplicate task_id '{tid}' in persisted DAG '{dpath}'.")
+            node = DAGNode.from_dict(raw_n)
+            if node.status not in valid_task_statuses:
+                raise ValueError(
+                    f"Unrecognized persisted DAG node status '{node.status}' for task_id '{tid}' in '{dpath}'."
+                )
+            if recover_running and node.status == TaskStatus.RUNNING.value:
+                node.status = TaskStatus.PENDING.value
+                needs_running_recovery_write = True
+            loaded_order.append(tid)
+            loaded_nodes[tid] = node
+
+        self.settled_decisions |= loaded_settled
+        for tid in loaded_order:
+            if not overwrite_existing and tid in self.nodes:
+                continue
+            if tid not in self.nodes:
+                self._order.append(tid)
+            self.nodes[tid] = loaded_nodes[tid]
+
+        if recover_running and needs_running_recovery_write:
+            self.save_to_workspace(workspace_root)
+
+    def is_node_runnable_ready(
+        self,
+        task_id: str,
+        active_pending_decisions: set[str] | None = None,
+    ) -> bool:
+        """Return True if node is READY or PENDING with all prerequisites satisfied and zero unsettled PI blocks."""
+        node = self.nodes.get(task_id)
+        if node is None:
+            return False
+        if node.status == TaskStatus.READY.value:
+            return True
+        if node.status != TaskStatus.PENDING.value:
+            return False
+        active_set = active_pending_decisions or set()
+        settled = set(self.settled_decisions) - active_set
+        if node.blocking_decision_id and node.blocking_decision_id not in settled:
+            return False
+        if any(did in active_set or did not in settled for did in node.decision_deps):
+            return False
+        return all(
+            dep in self.nodes and self.nodes[dep].status in _TERMINAL_DONE_STATUSES
+            for dep in node.depends_on
+        )
+
+    def prune_for_checkpoint_rollback(
+        self,
+        max_phase_order: int,
+        allowed_task_ids: set[str],
+    ) -> list[str]:
+        """Remove persisted DAG nodes created after a rolled-back checkpoint phase."""
+        pruned: list[str] = []
+        kept_order: list[str] = []
+        for tid in self._order:
+            node = self.nodes[tid]
+            p_ord = _parse_dag_phase_order(node.phase)
+            if p_ord > max_phase_order or (p_ord == max_phase_order and tid not in allowed_task_ids):
+                pruned.append(tid)
+                self.nodes.pop(tid, None)
+            else:
+                kept_order.append(tid)
+        self._order = kept_order
+        if pruned:
+            self.save_to_workspace()
+        return pruned
+
+    def recover_interrupted_running_nodes(
+        self,
+        *,
+        state: dict[str, Any] | None = None,
+    ) -> list[str]:
+        """Coordinator-owned crash recovery normalizing interrupted RUNNING nodes to PENDING and clearing settled PI blocks (B-P1-14, NEW-B-P1-02, R3-B-P1-01)."""
+        if self.workspace_root is not None:
+            self._seed_settled_from_ledger(self.workspace_root)
+        active_pending: set[str] = set()
+        if state is not None:
+            for d in state.get("pending_pi_decisions", []):
+                if isinstance(d, dict) and d.get("decision_id"):
+                    did_s = str(d["decision_id"])
+                    if d.get("status", "PENDING") == "SETTLED":
+                        self.settled_decisions.add(did_s)
+                    else:
+                        active_pending.add(did_s)
+        settled = set(self.settled_decisions) - active_pending
+
+        recovered_ids: list[str] = []
+        changed = False
+        for tid in self._order:
+            node = self.nodes[tid]
+            if node.status == TaskStatus.RUNNING.value:
+                recovered_ids.append(tid)
+                changed = True
+                still_blk = next(
+                    (d for d in node.decision_deps if d in active_pending or d not in settled),
+                    None,
+                )
+                if node.blocking_decision_id and node.blocking_decision_id not in settled:
+                    still_blk = node.blocking_decision_id
+                if still_blk is not None:
+                    node.status = TaskStatus.BLOCKED_ON_PI.value
+                    node.blocking_decision_id = still_blk
+                elif all(
+                    dep in self.nodes and self.nodes[dep].status in _TERMINAL_DONE_STATUSES
+                    for dep in node.depends_on
+                ):
+                    # NEW-R4-B1-P1-01: Promote interrupted runnable RUNNING tasks directly to READY so wait-state & state counters agree!
+                    node.status = TaskStatus.READY.value
+                else:
                     node.status = TaskStatus.PENDING.value
-                self.add_node(node)
+            elif node.status == TaskStatus.BLOCKED_ON_PI.value:
+                blk_did = node.blocking_decision_id
+                still_blocked_dep = next(
+                    (d for d in node.decision_deps if d in active_pending or d not in settled),
+                    None,
+                )
+                if blk_did and blk_did in settled:
+                    # R3-B-P1-01: Rebind to remaining unsettled decision_dep when primary blocking_decision_id settled!
+                    if still_blocked_dep is not None:
+                        node.blocking_decision_id = still_blocked_dep
+                        changed = True
+                    else:
+                        node.blocking_decision_id = None
+                        if all(
+                            dep in self.nodes and self.nodes[dep].status in _TERMINAL_DONE_STATUSES
+                            for dep in node.depends_on
+                        ):
+                            node.status = TaskStatus.READY.value
+                        else:
+                            node.status = TaskStatus.PENDING.value
+                        changed = True
+        if changed:
+            self.save_to_workspace()
+        return recovered_ids
 
     def save_to_workspace(self, workspace_root: Path | None = None) -> None:
         dpath = self._dag_file(workspace_root)
@@ -144,10 +326,7 @@ class DAGScheduler:
             "settled_decisions": sorted(self.settled_decisions),
             "nodes": [self.nodes[tid].to_dict() for tid in self._order],
         }
-        try:
-            atomic_write_json(dpath, payload)
-        except OSError:
-            pass
+        atomic_write_json(dpath, payload)
 
     def add_node(self, node: DAGNode) -> DAGNode:
         if node.task_id not in self.nodes:
@@ -213,6 +392,14 @@ class DAGScheduler:
             }:
                 continue
 
+            # 0. Missing prerequisite -> BLOCKED_BY_FAILURE (B-P1-10)
+            missing_dep = next((dep for dep in node.depends_on if dep not in self.nodes), None)
+            if missing_dep is not None:
+                node.status = TaskStatus.BLOCKED_BY_FAILURE.value
+                node.failed_dep_id = missing_dep
+                node.error_message = f"Missing prerequisite task '{missing_dep}'."
+                continue
+
             # 1. Propagate failed prerequisites -> BLOCKED_BY_FAILURE (D41)
             failed_dep = next(
                 (
@@ -268,6 +455,49 @@ class DAGScheduler:
             else:
                 node.status = TaskStatus.PENDING.value
 
+        # Detect dependency cycles iteratively (avoiding recursion depth limits on deep graphs)
+        pending_set = {
+            tid for tid in self._order if self.nodes[tid].status == TaskStatus.PENDING.value
+        }
+        if pending_set:
+            state_color: dict[str, int] = {}  # 1 = visiting, 2 = clean
+            cyclic_nodes: set[str] = set()
+            for start_tid in sorted(pending_set):
+                if start_tid in state_color or start_tid in cyclic_nodes:
+                    continue
+                stack: list[tuple[str, int]] = [(start_tid, 0)]
+                path_set: set[str] = {start_tid}
+                path_list: list[str] = [start_tid]
+                state_color[start_tid] = 1
+                while stack:
+                    cur_tid, dep_idx = stack[-1]
+                    deps = [d for d in self.nodes[cur_tid].depends_on if d in pending_set and d in self.nodes]
+                    if dep_idx < len(deps):
+                        stack[-1] = (cur_tid, dep_idx + 1)
+                        nxt = deps[dep_idx]
+                        if nxt in path_set or nxt in cyclic_nodes:
+                            for p_node in reversed(path_list):
+                                cyclic_nodes.add(p_node)
+                                if p_node == nxt:
+                                    break
+                        elif state_color.get(nxt) != 2:
+                            state_color[nxt] = 1
+                            path_set.add(nxt)
+                            path_list.append(nxt)
+                            stack.append((nxt, 0))
+                    else:
+                        stack.pop()
+                        path_set.discard(cur_tid)
+                        if path_list and path_list[-1] == cur_tid:
+                            path_list.pop()
+                        if cur_tid not in cyclic_nodes:
+                            state_color[cur_tid] = 2
+            for ctid in cyclic_nodes:
+                cnode = self.nodes[ctid]
+                cnode.status = TaskStatus.BLOCKED_BY_FAILURE.value
+                cnode.failed_dep_id = cnode.depends_on[0] if cnode.depends_on else ctid
+                cnode.error_message = "Cyclic task dependency detected."
+
         if state is not None:
             self.sync_to_state(state)
         else:
@@ -279,6 +509,8 @@ class DAGScheduler:
         node.status = TaskStatus.RUNNING.value
         if state is not None:
             self.sync_to_state(state)
+        else:
+            self.save_to_workspace()
         return node
 
     def mark_awaiting_host(self, task_id: str, state: dict[str, Any] | None = None) -> DAGNode:
@@ -286,6 +518,8 @@ class DAGScheduler:
         node.status = TaskStatus.AWAITING_HOST.value
         if state is not None:
             self.sync_to_state(state)
+        else:
+            self.save_to_workspace()
         return node
 
     def mark_completed(
@@ -307,6 +541,8 @@ class DAGScheduler:
             self._result_cache[node.cache_key] = cached_value
         if state is not None:
             self.sync_to_state(state)
+        else:
+            self.save_to_workspace()
         return node
 
     def mark_failed(
@@ -326,6 +562,8 @@ class DAGScheduler:
                 propagated.append(desc_id)
         if state is not None:
             self.sync_to_state(state)
+        else:
+            self.save_to_workspace()
         return propagated
 
     def block_branch_on_pi(
@@ -506,6 +744,8 @@ class DAGScheduler:
             )
         ]
         ready_count = 0
+        host_count = 0
+        ordinary_pending_count = 0
 
         for tid in self._order:
             n = self.nodes[tid]
@@ -525,8 +765,12 @@ class DAGScheduler:
                 TaskStatus.READY.value,
                 TaskStatus.AWAITING_HOST.value,
             }:
-                if st == TaskStatus.READY.value:
+                if st == TaskStatus.READY.value or self.is_node_runnable_ready(tid, active_dec_ids):
                     ready_count += 1
+                elif st == TaskStatus.AWAITING_HOST.value:
+                    host_count += 1
+                else:
+                    ordinary_pending_count += 1
                 pending.append(tid)
             elif st == TaskStatus.FAILED.value:
                 failed.append(
@@ -563,5 +807,9 @@ class DAGScheduler:
         state["pending_tasks"] = pending
         state["failed_tasks"] = failed
         state["blocked_tasks"] = blocked
-        state.setdefault("execution_disclosure", {})["runnable_ready_tasks"] = ready_count
+        disc = state.setdefault("execution_disclosure", {})
+        disc["dag_synced"] = True
+        disc["runnable_ready_tasks"] = ready_count
+        disc["awaiting_host_tasks"] = host_count
+        disc["ordinary_pending_tasks"] = ordinary_pending_count
         self.save_to_workspace()

@@ -61,7 +61,7 @@ A more exciting title is not a reason to reframe. If a condition is uncertain, u
 - `question_origin`, `looks_taken` and `exposure_status` are not elements. Track them in candidate metadata from creation, including at `SPARK`.
 - For theory-first work, element 4 may be a theoretical conflict or an unobserved prediction. Label it as such.
 - "Unknown" is acceptable at `TENSION`. At `QUESTION`, an unknown must have a plan that resolves it before major spending.
-- **Merge duplicates**: candidates with the same estimand and the same prediction wedge are one candidate, however different their wording.
+- **Merge duplicates (`D28`)**: merge candidates only when independent unit, target estimand and discriminating prediction wedge all match; preserve distinct mechanisms as separate hypotheses within an explicit observational-equivalence group if present contrasts cannot separate them, recording which added observation would break the tie.
 
 ## Five-Bucket Triage
 

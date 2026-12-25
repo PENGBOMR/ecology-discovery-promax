@@ -3,7 +3,7 @@
 **Ecological Scientific Discovery, Research-Question Reframing, Autonomous Multi-Agent Orchestration & Competing-Hypothesis Design Skill (Zero-Dependency Python 3.10+ Toolkit)**  
 **生态学科学发现、研究问题重构、多模型自主研究编排与竞争性假设设计技能（`v0.1-trial` 试用版，纯标准库零依赖工具包）**
 
-> **Trial & Verification Status (`v0.1-trial`)**: The foundational **Layer 1** scientific discovery protocol and tabular profiler completed multi-round non-author cross-review (`NON-AUTHOR FINAL SIGN-OFF: PASS` for Layer 1) between **Claude** (`claude-opus-5-6`) and **Gemini** (`Gemini Carbon (High)`), and **Layer 2** Autonomous Multi-Agent Research Mode & Long-Term Memory is undergoing non-author cross-review and offline contract verification (`P1`–`P9` empirical CLI probes). **OpenAI Codex** did not participate in this `v0.1-trial` cycle due to quota exhaustion (`0` invocations, no Codex design or sign-off simulated; live third-party Codex audit remains pending quota restoration). Automated tests, deterministic offline adapter stubs, and blind synthetic paired vignettes verify structural integrity, epistemic state invariants, tabular asset profiling, and repository privacy hygiene—**they do not validate real-world scientific discovery efficacy**. Keep `v0.1-trial` status and explicit-only invocation (`allow_implicit_invocation: false`) until blind Phase 3 evaluation on held-out real ecological research passes.
+> **Trial & Verification Status (`v0.1-trial`)**: The foundational **Layer 1** scientific discovery protocol and tabular profiler completed multi-round non-author cross-review (`NON-AUTHOR FINAL SIGN-OFF: PASS` for Layer 1) between **Claude** (`claude-opus-5-6`) and **Gemini** (`Gemini Carbon (High)`), and **Layer 2** Autonomous Multi-Agent Research Mode & Long-Term Memory is undergoing multi-round non-author cross-review, independent third-party audit, and offline contract verification (`P1`–`P9` empirical CLI probes). Live OpenAI Codex CLI interoperability was not verified during the original implementation cycle; provider availability is recorded strictly from runtime execution records without simulated outputs. Automated tests, deterministic offline adapter stubs, and blind synthetic paired vignettes verify structural integrity, epistemic state invariants, tabular asset profiling, and repository privacy hygiene—**they do not validate real-world scientific discovery efficacy**. Keep `v0.1-trial` status and explicit-only invocation (`allow_implicit_invocation: false`) until blind Phase 3 evaluation on held-out real ecological research passes.
 
 `ecology-discovery-promax` operates **upstream** of manuscript drafting and peer review. It collaborates with ecological scientists to examine what is physically measured, separate mathematical or pipeline artifacts from real ecological processes (including compositional turnover and selective mortality), formulate competing mechanistic explanations, design the lowest-cost discriminating observation or experiment, and—just as importantly—**leave sound normal studies alone (`KEEP`) or recommend stopping unidentifiable dead ends**.
 
@@ -47,7 +47,7 @@ Researchers can enter from any route and switch mid-inquiry (sticky provenance t
 Every safeguard is honestly classified in code and documentation as `ENFORCED` (deterministic Python/OS invariant), `DETECTED` (hash/canary/audit tripwire), or `PROCEDURAL` (prompt contract / PI attestation / host-session rule):
 
 - **Construct-to-Estimand Separation**: Explicitly distinguishes *ecological concept $\neq$ observable indicator $\neq$ proxy/product $\neq$ model output $\neq$ statistical estimand*.
-- **Holdout-First Split & Universal `may_confirm()` Gate (`ENFORCED`)**: Phase 1 inspects raw workbooks with `--structure-only` and splits linked tables along independent sampling units *before* profiling the discovery partition. Phase 6 caps exploratory checks at `SURVIVED_PILOT_SCREENING`; `CONFIRMED_WITHIN_SCOPE` requires `may_confirm()` on a pre-committed, unseen `holdout` (one-time `SPENT` after PI `Decision F`) or `independent` error-source dataset for **both** `POST-DATA` and `PRE-DATA` claims.
+- **Holdout-First Split & Universal `may_confirm()` Gate (`ENFORCED`)**: Phase 1 inspects raw workbooks with `--structure-only` (suppressing unapproved column distinct counts, whole-row duplicates, and raw `.xlsx` formula literals/examples) and splits linked tables along independent sampling units *before* profiling the discovery partition. Unrestricted pre-split profiles never enter proposal packets or visible reports. Phase 6 caps exploratory checks at `SURVIVED_PILOT_SCREENING`; `CONFIRMED_WITHIN_SCOPE` requires `may_confirm()` on a pre-committed, unseen `holdout` (one-time `SPENT` after PI `Decision F`) or `independent` error-source dataset for **both** `POST-DATA` and `PRE-DATA` claims.
 - **SHA-256 Proposal Freeze, Idea Conservation & Anti-Popularity (`ENFORCED` + `DETECTED`)**: Phase 2 proposals freeze into `FREEZE_MANIFEST.json` before cross-review unlocks (`LATE_FROZEN` addenda never reopen Cycle 1); `check_conservation()` accounts for 100% of source ideas (`SPLIT_FROM` tracked); `proposer_count` is excluded from `CANDIDATE_QUESTION_MATRIX.csv` and ranking.
 - **Never-Rolled-Back Append-Only Ledgers & Excel-Resilient Views (`ENFORCED`)**: `_internal/ledgers/{looks,tests,evidence,holdout,decisions,queries,provenance}.jsonl` survive `resume --checkpoint` without erasing looks or unspending holdouts; locked `.csv` views record `VIEW_SYNC_PENDING` without crashing.
 - **Context-Stripped Falsification & `FULL-TEXT` Novelty Gate (`ENFORCED`)**: Phase 7 builds allow-listed packets with comment-stripped analysis code, all `PARENT_TEST_ID` family runs/nulls, and `looks_taken` counts. Recommending `STOP` as "already solved" requires `FULL-TEXT` depth with `quote_verified` text (`MEMORY` is excluded from `REFERENCES.bib`).
@@ -98,7 +98,7 @@ ecology-discovery-promax/
 │   └── discovery_orchestrator/                        # Pure-stdlib Phase 0–9 state, ledgers, safeguards & memory
 └── tests/
     ├── test_ecology_discovery_promax.py               # Structure, profiler forensics, firewall & hygiene suite
-    ├── test_synthetic_paired_benchmark.py             # 20-archetype paired-flip fixture & profiler suite
+    ├── test_synthetic_paired_benchmark.py             # 20-archetype paired-flip & declared-bundle benchmark suite
     └── test_discovery_orchestrator.py                 # Offline deterministic orchestration & safeguard suite
 ```
 
@@ -109,10 +109,12 @@ ecology-discovery-promax/
 ```bash
 # 1. Read-only tabular profiler (full discovery scan or pre-split --structure-only check)
 python -B scripts/profile_tabular_data.py ./field_measurements.csv --group-col block_id --redact site_code
-python -B scripts/profile_tabular_data.py ./survey_workbook.xlsx --sheet Chemistry --structure-only
+python -B scripts/profile_tabular_data.py ./survey_workbook.xlsx --sheet Chemistry --structure-only --design-cols plot_id
 
 # 2. Autonomous Multi-Agent Research Orchestrator (10 daily + 4 support commands)
 # Note: Research advances only while the foreground CLI process is running (no background daemon).
+# Keep custom --workspace and --memory-dir locations outside version-controlled folders or explicitly Git-ignored
+# (default _RESEARCH_DISCOVERY/, *__discovery/, and _LONG_TERM_MEMORY/ directories are listed in .gitignore).
 # Pass --allow-pilot-scripts at startup to grant one-time PI consent for executing Phase 6 pilot scripts.
 python -B scripts/orchestrate_discovery.py doctor --data-dir ./project_data
 python -B scripts/orchestrate_discovery.py start --data-dir ./project_data --mode Standard --allow-providers claude,gemini --allow-pilot-scripts

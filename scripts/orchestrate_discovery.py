@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import importlib
 import inspect
 import io
 import json
@@ -67,17 +68,52 @@ from discovery_orchestrator import (  # noqa: E402
     poll_control_commands,
     privacy_guard,
     resolve_default_workspace,
+    sha256_text,
     submit_control_command,
     utc_now_iso,
 )
-from discovery_orchestrator.adapters import AdapterRegistry  # noqa: E402
+from discovery_orchestrator.adapters import AdapterRegistry, verify_gemini_model_family  # noqa: E402
 from discovery_orchestrator.handoff_packager import EXPORT_ALLOWED_TOP_DIRS, HandoffPackager  # noqa: E402
 from discovery_orchestrator.memory import LongTermMemory, build_dataset_memory_profile  # noqa: E402
+from discovery_orchestrator.models import ExposureStatus, sha256_bytes  # noqa: E402
 from discovery_orchestrator.packets import build_facts_only_brief  # noqa: E402
 from discovery_orchestrator.pi_governance import PIGovernance  # noqa: E402
 from discovery_orchestrator.pilot_runner import PilotRunner  # noqa: E402
 from discovery_orchestrator.safeguards import verify_freeze_gate  # noqa: E402
 from discovery_orchestrator.state import process_control_commands  # noqa: E402
+from discovery_orchestrator.workspace import _canonicalize_unit_id  # noqa: E402
+
+_SAFE_PROJECT_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_OBS_ID_EXCLUDE_NAMES: frozenset[str] = frozenset(
+    {"row_id", "record_id", "observation_id", "obs_id", "sample_id", "subsample_id", "index"}
+)
+_OBSERVATION_TIME_TOKEN_RE = re.compile(
+    r"(?:^|[_.\s-])(?:year|years|date|datetime|timestamp|time|campaign|season|period)(?:$|[_.\s-])",
+    re.IGNORECASE,
+)
+_STATIC_METADATA_TIME_EXCLUDE_RE = re.compile(
+    r"(?:establish|install|plant|birth|construct|built|fenc|found|origin|protocol|calibrat|metadata|archive|creat|updat|age|lifespan|runtime|duration)",
+    re.IGNORECASE,
+)
+
+
+def _is_observation_time_header(header_raw: str) -> bool:
+    """Return True ONLY for observation-time headers, excluding establishment/protocol/installation dates (E-P1-04)."""
+    h = str(header_raw or "").strip()
+    if not h:
+        return False
+    return bool(_OBSERVATION_TIME_TOKEN_RE.search(h) and not _STATIC_METADATA_TIME_EXCLUDE_RE.search(h))
+
+
+def _validate_safe_project_label(raw_label: str) -> str:
+    """Validate --project-name against path traversal, separators, and drive prefixes (E-P0-04)."""
+    s = str(raw_label or "").strip()
+    if not s or ".." in s or "/" in s or "\\" in s or ":" in s or not _SAFE_PROJECT_LABEL_RE.fullmatch(s):
+        raise OrchestrationError(
+            f"Invalid project/version label '{raw_label}': must be a single safe identifier matching [A-Za-z0-9][A-Za-z0-9._-]{{0,63}} without '..' or path separators."
+        )
+    return s
 
 EXECUTION_DISCLOSURE_LINE = (
     "Disclosure: Research advances only while this foreground process is running "
@@ -164,15 +200,79 @@ def _resolve_workspace_and_config(
 
 
 def _load_extra_config_json(raw_arg: str | None) -> dict[str, Any]:
+    """Parse inline JSON objects first before probing filesystem paths (E-P2-02)."""
     if not raw_arg or not str(raw_arg).strip():
         return {}
     s = str(raw_arg).strip()
-    candidate_path = Path(s)
-    if candidate_path.is_file():
+    if s.startswith("{"):
+        obj = json.loads(s)
+        if not isinstance(obj, dict):
+            raise ValueError("Inline JSON configuration must be a JSON object {...}.")
+        return obj
+    if s.startswith("[") or s in {"true", "false", "null"} or re.fullmatch(r"-?\d+(?:\.\d+)?", s):
+        raise ValueError("Expected a JSON object {...} or path to a JSON object file; non-object JSON rejected.")
+    try:
+        candidate_path = Path(s)
+        is_existing_file = candidate_path.is_file()
+    except OSError:
+        is_existing_file = False
+    if is_existing_file:
         obj = json.loads(candidate_path.read_text(encoding="utf-8"))
-        return obj if isinstance(obj, dict) else {}
+        if not isinstance(obj, dict):
+            raise ValueError(f"JSON file '{candidate_path.name}' must contain a JSON object {{...}}.")
+        return obj
     obj = json.loads(s)
-    return obj if isinstance(obj, dict) else {}
+    if not isinstance(obj, dict):
+        raise ValueError("Configuration/specification JSON must be a JSON object {...}.")
+    return obj
+
+
+_RESUME_CONFIG_LOCKED_KEYS: frozenset[str] = frozenset(
+    {
+        "data_dir",
+        "memory_dir",
+        "memory_store_id",
+        "memory_enabled",
+        "unit_column",
+        "allow_providers",
+        "default_consent_tier",
+        "allow_env_api_keys",
+        "pi_pilot_script_consent",
+        "allow_pilot_execution",
+        "mode",
+        "project_id",
+    }
+)
+
+
+def _merge_resume_runtime_config(cfg: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
+    """Merge runtime-only settings on resume; refuse changes to data/memory binding and consent keys."""
+    if not extra:
+        return cfg
+    locked_hits = sorted(k for k in extra if k in _RESUME_CONFIG_LOCKED_KEYS)
+    if locked_hits:
+        raise OrchestrationError(
+            f"resume --config-json cannot change binding/consent keys {locked_hits}; use 'start' with explicit flags instead."
+        )
+    merged = dict(cfg)
+    for key, val in extra.items():
+        if key == "providers" and isinstance(val, dict):
+            provs = dict(merged.get("providers") or {}) if isinstance(merged.get("providers"), dict) else {}
+            for pname, pcfg in val.items():
+                if not isinstance(pcfg, dict):
+                    raise OrchestrationError(f"resume --config-json provider '{pname}' settings must be a JSON object.")
+                consent_keys = sorted(k for k in pcfg if "consent" in str(k).lower() or "row_level" in str(k).lower())
+                if consent_keys:
+                    raise OrchestrationError(
+                        f"resume --config-json cannot change provider consent keys {consent_keys} for '{pname}'."
+                    )
+                base_p = dict(provs.get(pname) or {}) if isinstance(provs.get(pname), dict) else {}
+                base_p.update(pcfg)
+                provs[pname] = base_p
+            merged["providers"] = provs
+        else:
+            merged[key] = val
+    return merged
 
 
 def _load_raw_baseline_manifest(ws_root: Path, state: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -217,73 +317,278 @@ PHASE_INDEX_TO_ID: dict[int, str] = {
 }
 
 
+_DESIGN_UNIT_CANDIDATE_COLS: tuple[str, ...] = (
+    "watershed_id",
+    "watershed",
+    "catchment_id",
+    "catchment",
+    "site_id",
+    "site",
+    "station_id",
+    "station",
+    "block_id",
+    "block",
+    "plot_id",
+    "plot",
+    "mesocosm_id",
+    "mesocosm",
+    "transect_id",
+    "transect",
+    "unit_id",
+    "unit",
+)
+
+
+def _extract_table_observation_periods(rf: Path, workspace: WorkspaceManager) -> int | None:
+    """Count distinct observation periods in a measurement-bearing table's verified observation-time column(s) without reading outcomes (E-P1-04)."""
+    year_re = re.compile(r"\b(19\d{2}|20\d{2})\b")
+    ext = rf.suffix.lower()
+    headers: list[str] = []
+    data_rows: list[list[str]] = []
+    if ext in {".csv", ".tsv"}:
+        try:
+            text, _ = workspace._decode_csv_text(rf.read_bytes())
+            delim = workspace._sniff_delimiter(text, rf.suffix)
+            rows = [r for r in csv.reader(io.StringIO(text), delimiter=delim) if any(c.strip() for c in r)]
+        except (OSError, ValueError, csv.Error):
+            return None
+        if rows:
+            headers = [h.strip() for h in rows[0]]
+            data_rows = rows[1:]
+    elif ext == ".xlsx":
+        try:
+            xlsx_res = workspace._read_xlsx_rows_for_split(rf)
+        except (OSError, ValueError, KeyError):
+            xlsx_res = None
+        if xlsx_res is not None:
+            headers_x, rows_x = xlsx_res
+            headers = [h.strip() for h in (headers_x or [])]
+            data_rows = list(rows_x or [])
+    if not headers or not data_rows:
+        return None
+
+    obs_time_idxs = [idx for idx, h in enumerate(headers) if _is_observation_time_header(h)]
+    if not obs_time_idxs:
+        return None
+
+    design_or_meta_cols = {c.lower() for c in _DESIGN_UNIT_CANDIDATE_COLS} | set(_OBS_ID_EXCLUDE_NAMES)
+    has_measurement_col = any(
+        h.strip()
+        and h.strip().lower() not in design_or_meta_cols
+        and not _is_observation_time_header(h)
+        and not _STATIC_METADATA_TIME_EXCLUDE_RE.search(h)
+        for h in headers
+    )
+    if not has_measurement_col:
+        return None
+
+    years_found: set[int] = set()
+    period_tokens: set[str] = set()
+    for r in data_rows:
+        for tidx in obs_time_idxs:
+            if tidx < len(r):
+                cell_s = str(r[tidx] or "").strip()
+                if not cell_s:
+                    continue
+                ym = year_re.findall(cell_s)
+                if ym:
+                    for yv in ym:
+                        years_found.add(int(yv))
+                else:
+                    period_tokens.add(cell_s.lower())
+    if years_found:
+        return len(years_found)
+    if period_tokens:
+        return len(period_tokens)
+    return None
+
+
 def _scan_structure_headers_and_rows(workspace: WorkspaceManager) -> tuple[list[dict[str, Any]], int, list[str]]:
-    """Run structure-only header scan across raw tabular files without computing value summaries."""
+    """Run structure-only header scan across raw tabular files with per-table observation-period attribution (A-P0-01, E-P1-04)."""
     hdr_vars: list[dict[str, Any]] = []
     tot_rows = 0
     scanned_names: list[str] = []
     for rf in workspace.iter_raw_files():
         if rf.suffix.lower() in {".csv", ".tsv", ".xlsx"}:
-            sprof = ptd.profile_table(rf, structure_only=True)
+            sprof = ptd.profile_table(
+                rf,
+                structure_only=True,
+                design_columns=list(_DESIGN_UNIT_CANDIDATE_COLS),
+            )
             scanned_names.append(rf.name)
+            tbl_obs_periods = _extract_table_observation_periods(rf, workspace)
             if sprof.get("status") == "complete":
                 tot_rows += int(sprof.get("row_count", 0))
                 for col_meta in sprof.get("columns") or []:
+                    cname_raw = str(col_meta.get("name", "") or "")
+                    if _STATIC_METADATA_TIME_EXCLUDE_RE.search(cname_raw):
+                        col_periods = None
+                    else:
+                        col_periods = tbl_obs_periods
                     hdr_vars.append(
                         {
-                            "name": col_meta.get("name", ""),
+                            "name": cname_raw,
                             "effective_distinct_levels": col_meta.get("effective_distinct_levels"),
+                            "observed_periods": col_periods,
+                            "table_periods_checked": True,
                         }
                     )
     return hdr_vars, tot_rows, scanned_names
 
 
-def _extract_design_unit_ids_and_span(workspace: WorkspaceManager, unit_hint: str | None) -> tuple[list[str], str]:
-    """Extract sampling-unit IDs and temporal span from design/ID/year columns without reading outcomes (B-P1-18)."""
+def _extract_design_unit_meta(
+    workspace: WorkspaceManager,
+    unit_hint: str | None,
+) -> tuple[list[str], str, str | None, int | None]:
+    """Extract canonicalized unit IDs, temporal span, unit type, and period count across CSV/TSV AND XLSX (R3-P1-1, E-P1-05..06)."""
+    unit_ids, span, utype, periods_cnt, _raw_col = _extract_design_unit_meta_with_col(workspace, unit_hint)
+    return unit_ids, span, utype, periods_cnt
+
+
+def _extract_design_unit_meta_with_col(
+    workspace: WorkspaceManager,
+    unit_hint: str | None,
+) -> tuple[list[str], str, str | None, int | None, str | None]:
+    """Select one authoritative sampling-unit column with exact-match precedence over aliases (E-P1-05)."""
     unit_ids: set[str] = set()
     years: set[int] = set()
     year_re = re.compile(r"\b(19\d{2}|20\d{2})\b")
-
-    for rf in workspace.iter_raw_files():
-        if rf.suffix.lower() not in {".csv", ".tsv"}:
-            continue
-        try:
-            text, _ = workspace._decode_csv_text(rf.read_bytes())
-            delim = workspace._sniff_delimiter(text, rf.suffix)
-            rows = [r for r in csv.reader(io.StringIO(text), delimiter=delim) if any(c.strip() for c in r)]
-        except OSError:
-            continue
-        if len(rows) < 2:
-            continue
-        headers = [h.strip() for h in rows[0]]
-        u_idx = -1
-        for idx, h in enumerate(headers):
-            hl = h.lower()
-            if unit_hint and hl == unit_hint.strip().lower():
-                u_idx = idx
+    hierarchy_priority: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("watershed", ("watershed_id", "watershed")),
+        ("catchment", ("catchment_id", "catchment")),
+        ("site", ("site_id", "site")),
+        ("station", ("station_id", "station")),
+        ("block", ("block_id", "block")),
+        ("plot", ("plot_id", "plot")),
+        ("mesocosm", ("mesocosm_id", "mesocosm")),
+        ("transect", ("transect_id", "transect")),
+        ("unit", ("unit_id", "unit")),
+    )
+    explicit_hint_raw = str(unit_hint or "").strip()
+    chosen_unit_col_low: str = explicit_hint_raw.lower()
+    chosen_unit_col_raw: str | None = explicit_hint_raw or None
+    detected_unit_type: str | None = None
+    if chosen_unit_col_low:
+        for utype, aliases in hierarchy_priority:
+            if chosen_unit_col_low == utype or chosen_unit_col_low in aliases:
+                detected_unit_type = utype
                 break
-            if u_idx < 0 and (
-                hl in {"plot_id", "site_id", "block_id", "watershed_id", "unit_id", "station_id"}
-                or hl.endswith("_id")
-            ):
-                u_idx = idx
-        date_idxs = [
-            idx
-            for idx, h in enumerate(headers)
-            if any(tok in h.lower() for tok in ("year", "date", "time", "campaign", "season"))
-        ]
-        for r in rows[1:]:
+        if detected_unit_type is None and chosen_unit_col_low not in _OBS_ID_EXCLUDE_NAMES:
+            detected_unit_type = chosen_unit_col_low.removesuffix("_id")
+
+    parsed_tables: list[tuple[list[str], list[list[str]]]] = []
+    for rf in workspace.iter_raw_files():
+        ext = rf.suffix.lower()
+        if ext in {".csv", ".tsv"}:
+            try:
+                text, _ = workspace._decode_csv_text(rf.read_bytes())
+                delim = workspace._sniff_delimiter(text, rf.suffix)
+                rows = [r for r in csv.reader(io.StringIO(text), delimiter=delim) if any(c.strip() for c in r)]
+            except (OSError, ValueError, csv.Error) as exc_tab:
+                # Unreadable table stays explicitly unverified instead of crashing startup (E1-R3-P0-02)!
+                sys.stderr.write(
+                    f"WARNING: raw table '{rf.name}' could not be parsed for sampling-unit extraction "
+                    f"({type(exc_tab).__name__}); its unit IDs are UNVERIFIED.\n"
+                )
+                continue
+            if len(rows) >= 1:
+                parsed_tables.append(([h.strip() for h in rows[0]], rows[1:]))
+        elif ext == ".xlsx":
+            try:
+                xlsx_res = workspace._read_xlsx_rows_for_split(rf)
+            except (OSError, ValueError, KeyError) as exc_x:
+                sys.stderr.write(
+                    f"WARNING: raw workbook '{rf.name}' could not be parsed for sampling-unit extraction "
+                    f"({type(exc_x).__name__}); its unit IDs are UNVERIFIED.\n"
+                )
+                xlsx_res = None
+            if xlsx_res is not None:
+                headers_x, rows_x = xlsx_res
+                if headers_x:
+                    parsed_tables.append(([h.strip() for h in headers_x], list(rows_x or [])))
+
+    # Select one consistent highest-level sampling unit across tables when unit_hint is omitted (E-P1-05)
+    if not chosen_unit_col_low:
+        raw_by_low: dict[str, str] = {}
+        for hdrs, _ in parsed_tables:
+            for h in hdrs:
+                if h and h.lower() not in raw_by_low:
+                    raw_by_low[h.lower()] = h
+        for utype, aliases in hierarchy_priority:
+            hit_alias = next((a for a in aliases if a in raw_by_low), None)
+            if hit_alias:
+                chosen_unit_col_low = hit_alias
+                chosen_unit_col_raw = raw_by_low[hit_alias]
+                detected_unit_type = utype
+                break
+        if not chosen_unit_col_low:
+            for hdrs, _ in parsed_tables:
+                fallback_raw = next(
+                    (
+                        h
+                        for h in hdrs
+                        if h.lower().endswith("_id") and h.lower() not in _OBS_ID_EXCLUDE_NAMES
+                    ),
+                    "",
+                )
+                if fallback_raw:
+                    chosen_unit_col_low = fallback_raw.lower()
+                    chosen_unit_col_raw = fallback_raw
+                    detected_unit_type = chosen_unit_col_low.removesuffix("_id")
+                    break
+
+    design_or_meta_cols = {c.lower() for c in _DESIGN_UNIT_CANDIDATE_COLS} | set(_OBS_ID_EXCLUDE_NAMES)
+    explicit_col_found = False
+    for headers, data_rows in parsed_tables:
+        u_idx = -1
+        if chosen_unit_col_low:
+            # Exact column match ALWAYS takes precedence over aliases so 'site_id' never loses to an earlier 'site' column (E-P1-05)!
+            for idx, h in enumerate(headers):
+                if h.lower() == chosen_unit_col_low:
+                    u_idx = idx
+                    chosen_unit_col_raw = h
+                    explicit_col_found = True
+                    break
+            if u_idx < 0 and detected_unit_type and not explicit_hint_raw:
+                for idx, h in enumerate(headers):
+                    if h.lower() in {detected_unit_type, f"{detected_unit_type}_id"}:
+                        u_idx = idx
+                        break
+
+        has_measurement_col = any(
+            h.strip()
+            and h.strip().lower() not in design_or_meta_cols
+            and not _is_observation_time_header(h)
+            and not _STATIC_METADATA_TIME_EXCLUDE_RE.search(h)
+            for h in headers
+        )
+        date_idxs = (
+            [idx for idx, h in enumerate(headers) if _is_observation_time_header(h)]
+            if has_measurement_col
+            else []
+        )
+        for r in data_rows:
             if 0 <= u_idx < len(r):
-                uval = r[u_idx].strip()
-                if uval:
-                    unit_ids.add(uval)
+                cu = _canonicalize_unit_id(r[u_idx])
+                if cu:
+                    unit_ids.add(cu)
             for didx in date_idxs:
                 if didx < len(r):
-                    for m in year_re.findall(r[didx]):
+                    for m in year_re.findall(str(r[didx])):
                         years.add(int(m))
 
     span = f"{min(years)}-{max(years)}" if years else ""
-    return sorted(unit_ids), span
+    periods_cnt = len(years) if years else None
+    if explicit_hint_raw and not explicit_col_found:
+        # Never establish an asserted independent_unit_type from an absent --unit-column request (E-P1-05)!
+        return [], span, None, periods_cnt, None
+    return sorted(unit_ids), span, detected_unit_type, periods_cnt, chosen_unit_col_raw
+
+
+def _extract_design_unit_ids_and_span(workspace: WorkspaceManager, unit_hint: str | None) -> tuple[list[str], str]:
+    """Extract canonicalized sampling-unit IDs and temporal span across CSV/TSV/XLSX without reading outcomes (R3-P1-1)."""
+    unit_ids, span, _utype, _periods = _extract_design_unit_meta(workspace, unit_hint)
+    return unit_ids, span
 
 
 def _try_instantiate_phase_controller(
@@ -299,10 +604,13 @@ def _try_instantiate_phase_controller(
     packager: HandoffPackager,
     config: dict[str, Any],
 ) -> Any | None:
+    # Return None ONLY when the exact controller module is absent; missing dependencies inside an installed controller propagate (E1-R3-P0-01)!
     try:
-        from discovery_orchestrator import phases as _phases_mod  # type: ignore[attr-defined]
-    except ImportError:
-        return None
+        _phases_mod = importlib.import_module("discovery_orchestrator.phases")
+    except ModuleNotFoundError as exc:
+        if exc.name == "discovery_orchestrator.phases":
+            return None
+        raise
 
     cls = getattr(_phases_mod, "PhaseController", None)
     if cls is None:
@@ -372,7 +680,16 @@ def _run_phase_controller_or_local_phase1(
             return latest_state, int(out["exit_code"])
         return latest_state, _status_to_exit_code(latest_state, registry)
 
-    assert state is not None
+    if state is None:
+        state = (
+            state_store.load()
+            if state_store.state_path.is_file()
+            else state_store.initialize(
+                project_name=_validate_safe_project_label(project_name),
+                project_root_rel="_RESEARCH_DISCOVERY",
+                mode=mode,
+            )
+        )
     if controller is not None:
         for method_name in ("run_until_phase", "run_all", "run_pipeline", "advance"):
             fn = getattr(controller, method_name, None)
@@ -444,7 +761,13 @@ def _run_phase_controller_or_local_phase1(
             if ext in {".csv", ".tsv", ".xlsx"}:
                 tabular_rels.append(rel)
                 if ext == ".xlsx":
-                    xlsx_struct_profiles.append(ptd.profile_table(fpath, structure_only=True))
+                    xlsx_struct_profiles.append(
+                        ptd.profile_table(
+                            fpath,
+                            structure_only=True,
+                            design_columns=list(_DESIGN_UNIT_CANDIDATE_COLS),
+                        )
+                    )
             elif ext in {".md", ".txt", ".docx", ".pdf"}:
                 design_records.append(privacy_guard.extract_design_only_facts(fpath))
 
@@ -455,21 +778,20 @@ def _run_phase_controller_or_local_phase1(
             state=state,
         )
 
+        # Use the SAME canonical hierarchy unit selection rule as Long-Term Memory (site_id over plot_id, E-P1-05)!
         unit_col = str(config.get("unit_column") or "").strip()
         if not unit_col and tabular_rels:
-            struct0 = ptd.profile_table(workspace.data_dir / tabular_rels[0], structure_only=True)
-            for cinfo in struct0.get("columns") or []:
-                cname = str(cinfo.get("name", ""))
-                if any(tok in cname.lower() for tok in ("site_id", "plot_id", "block_id", "watershed_id", "unit_id", "station_id")):
-                    unit_col = cname
-                    break
+            _u_ids, _u_span, _u_type, _u_periods, resolved_u_col = _extract_design_unit_meta_with_col(workspace, None)
+            unit_col = str(resolved_u_col or "").strip()
+            if unit_col:
+                config["unit_column"] = unit_col
 
+        rev_now = int((state.get("execution_disclosure") or {}).get("state_revision", 0))
         if unit_col and tabular_rels:
             split_meta = workspace.plan_and_materialize_holdout_split(
                 tabular_relpaths=tabular_rels,
                 unit_column=unit_col,
             )
-            rev_now = int((state.get("execution_disclosure") or {}).get("state_revision", 0))
             if split_meta["status"] == HoldoutStatus.LOCKED.value:
                 ledgers.append_holdout_event(
                     action="LOCK_HOLDOUT",
@@ -488,6 +810,14 @@ def _run_phase_controller_or_local_phase1(
                     note=str(split_meta.get("reason", "Insufficient units for split.")),
                     state_revision=rev_now,
                 )
+        elif tabular_rels:
+            ledgers.append_holdout_event(
+                action="MARK_NOT_FEASIBLE",
+                status=HoldoutStatus.NOT_FEASIBLE.value,
+                unit_column="",
+                note="No sampling-unit column resolved; withholding unpartitioned outcome profiling until design unit is clarified (E-P1-17).",
+                state_revision=rev_now,
+            )
 
         disc_profiles: list[dict[str, Any]] = list(xlsx_struct_profiles)
         part_dir = workspace.workspace_root / "_internal" / "partitions" / "discovery"
@@ -504,19 +834,35 @@ def _run_phase_controller_or_local_phase1(
                         result_visible=True,
                         summary=f"Profiled discovery partition {dfile.name}",
                     )
-        else:
+        elif unit_col:
+            # Known unit column had insufficient total units (<8) for holdout split; record honest full-dataset exposure!
             for rel in tabular_rels:
                 if Path(rel).suffix.lower() == ".xlsx":
                     continue
-                prof = ptd.profile_table(workspace.data_dir / rel, group_col=unit_col or None)
+                prof = ptd.profile_table(workspace.data_dir / rel, group_col=unit_col)
                 disc_profiles.append(prof)
                 ledgers.append_look(
-                    kind="PHASE_1_DISCOVERY_PROFILE",
-                    partition="discovery",
+                    kind="PHASE_1_UNSPLIT_FULL_DATA_PROFILE",
+                    partition="full_dataset_no_holdout",
                     variables=[str(c.get("name")) for c in (prof.get("columns") or [])],
-                    data_lineage_ids=["discovery"],
+                    data_lineage_ids=["discovery", "full_dataset_no_holdout"],
                     result_visible=True,
-                    summary=f"Profiled {Path(rel).name} (no holdout split feasible)",
+                    summary=f"Profiled {Path(rel).name} (holdout split not feasible; full dataset exposed)",
+                )
+        else:
+            # No sampling-unit column resolved: withhold raw outcome values using structure_only=True (E-P1-17)!
+            for rel in tabular_rels:
+                if Path(rel).suffix.lower() == ".xlsx":
+                    continue
+                prof = ptd.profile_table(workspace.data_dir / rel, structure_only=True)
+                disc_profiles.append(prof)
+                ledgers.append_look(
+                    kind="PHASE_1_UNPARTITIONED_STRUCTURE_ONLY",
+                    partition="raw_headers_only",
+                    variables=[str(c.get("name")) for c in (prof.get("columns") or [])],
+                    data_lineage_ids=[Path(rel).name],
+                    result_visible=False,
+                    summary=f"Structure-only scan of {Path(rel).name} (outcomes withheld pending unit_column clarification)",
                 )
 
         design_facts_dict: dict[str, Any] = {
@@ -589,9 +935,13 @@ def _consume_inbox_commands(
         kind = str(cmd.get("command_kind", "")).lower()
         payload = cmd.get("payload") if isinstance(cmd.get("payload"), dict) else {}
         if kind == "pause":
+            cur_st = str(state.get("project_status") or "")
+            if cur_st == ProjectStatus.BLOCKED.value:
+                # Never overwrite persistent BLOCKED status via queued pause (E-P1-22)
+                applied_notes.append("Ignored queued pause because project_status is BLOCKED.")
+                return
             paused_requested = True
             reason = str(payload.get("reason") or "Out-of-band pause command")
-            cur_st = str(state.get("project_status") or "")
             if cur_st != ProjectStatus.PAUSED.value:
                 state.setdefault("execution_disclosure", {})["pre_pause_status"] = cur_st
             state["project_status"] = ProjectStatus.PAUSED.value
@@ -599,16 +949,17 @@ def _consume_inbox_commands(
             applied_notes.append(f"Applied queued pause: {reason}")
         elif kind == "decide":
             did = str(payload.get("decision_id") or "").strip()
-            rep = str(payload.get("reply_text") or payload.get("choice") or "").strip()
+            raw_rep = payload.get("reply_text") if payload.get("reply_text") is not None else payload.get("choice")
+            rep_verbatim = "" if raw_rep is None else str(raw_rep)
             opt = payload.get("chosen_option")
             src = str(payload.get("reply_source") or ReplySource.DIRECT_TERMINAL.value)
             exp_app = payload.get("explicit_approved")
-            if not did or not rep:
+            if not did or not rep_verbatim.strip():
                 raise PIDecisionValidationError("Control decide message lacks decision_id or reply_text.")
             res = governance.record_decision_reply(
                 state,
                 decision_id=did,
-                reply_text=rep,
+                reply_text=rep_verbatim,
                 chosen_option=opt,
                 reply_source=src,
                 scheduler=scheduler,
@@ -625,15 +976,46 @@ def _consume_inbox_commands(
     return paused_requested, applied_notes, newly_rejected
 
 
-def _archive_prior_version_dirs_preserving_ledgers(ws_root: Path, prev_label: str) -> None:
-    """Archive prior 00_PROJECT..09_HANDOFF dirs on --fresh-version while keeping _internal/ledgers intact (R2-P2-1)."""
+def _archive_prior_version_dirs_preserving_ledgers(ws_root: Path, prev_label: str) -> Path:
+    """Archive prior 00_PROJECT..09_HANDOFF dirs + stale DAG/freeze state safely inside archived_versions (R2-P2-1, R3-P1-4, E-P0-04)."""
+    safe_label = re.sub(r"[^A-Za-z0-9._-]+", "_", str(prev_label or "prior").strip()).strip("._-") or "prior"
+    if ".." in safe_label:
+        safe_label = safe_label.replace("..", "_")
     ts_slug = re.sub(r"[^0-9A-Za-z]+", "", utc_now_iso())
-    arch_dir = ws_root / "_internal" / "archived_versions" / f"{prev_label}_{ts_slug}"
-    arch_dir.mkdir(parents=True, exist_ok=True)
+    arch_parent = (ws_root / "_internal" / "archived_versions").resolve()
+    arch_parent.mkdir(parents=True, exist_ok=True)
+
+    candidate_name = f"{safe_label}_{ts_slug}"
+    arch_dir = (arch_parent / candidate_name).resolve()
+    suffix_idx = 2
+    while arch_dir.exists():
+        arch_dir = (arch_parent / f"{candidate_name}_{suffix_idx}").resolve()
+        suffix_idx += 1
+    if arch_dir.parent != arch_parent:
+        raise OrchestrationError("Archive destination escaped _internal/archived_versions containment (E-P0-04).")
+
+    arch_dir.mkdir(parents=False, exist_ok=False)
     for dname in EXPORT_ALLOWED_TOP_DIRS:
         src_dir = ws_root / dname
         if src_dir.is_dir():
             shutil.move(str(src_dir), str(arch_dir / dname))
+
+    # Archive version-specific internal DAG, memory scan/report, and design/figure sidecars while keeping _internal/ledgers intact (R3-P1-4, E-P2)
+    internal_arch = arch_dir / "_internal_state"
+    for sidecar_name in (
+        "dag_nodes.json",
+        "memory_startup_scan.json",
+        "memory_startup_pi_report.md",
+        "released_memory_candidates.json",
+        "design_freeze_digests.json",
+        "verified_figure_aggregations.json",
+        "confirmatory_family_locks.json",
+    ):
+        sidecar_path = ws_root / "_internal" / sidecar_name
+        if sidecar_path.is_file():
+            internal_arch.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(sidecar_path), str(internal_arch / sidecar_name))
+    return arch_dir
 
 
 # --- Subcommand Handlers ---
@@ -698,6 +1080,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def cmd_start(args: argparse.Namespace) -> int:
+    validated_req_proj_name = _validate_safe_project_label(args.project_name)
     data_dir = Path(args.data_dir).resolve()
     if not data_dir.is_dir():
         if getattr(args, "json", False):
@@ -709,6 +1092,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             sys.stderr.write(f"Error: data directory not found: {data_dir.name}\n")
         return EXIT_ERROR
 
+    extra_cfg = _load_extra_config_json(args.config_json)
     ws_root = Path(args.workspace).resolve() if args.workspace else resolve_default_workspace(data_dir)
     workspace = WorkspaceManager(data_dir, ws_root)
     workspace.ensure_base()
@@ -716,90 +1100,47 @@ def cmd_start(args: argparse.Namespace) -> int:
     ledgers = LedgerStore(ws_root)
     state_store = StateStore(ws_root, ledgers=ledgers)
 
-    resuming_existing = False
-    prior_existing_state: dict[str, Any] | None = None
-    proj_name = args.project_name
-    if state_store.state_path.is_file():
-        prior_existing_state = state_store.load()
-        if not args.fresh_version:
-            if prior_existing_state.get("project_status") != ProjectStatus.COMPLETED.value:
-                resuming_existing = True
-        else:
-            m = re.match(r"^v(\d+)$", str(prior_existing_state.get("project_name", "v01")).strip())
-            if m and args.project_name == "v01":
-                proj_name = f"v{int(m.group(1)) + 1:02d}"
-
-    saved_cfg: dict[str, Any] = {}
-    cfg_file = ws_root / "00_PROJECT" / "PROJECT_CONFIG.json"
-    if resuming_existing and cfg_file.is_file():
-        try:
-            loaded_c = json.loads(cfg_file.read_text(encoding="utf-8"))
-            if isinstance(loaded_c, dict):
-                saved_cfg = loaded_c
-        except (OSError, json.JSONDecodeError):
-            saved_cfg = {}
-
-    extra_cfg = _load_extra_config_json(args.config_json)
-    merged_base: dict[str, Any] = dict(saved_cfg)
-    merged_base.update(extra_cfg)
-
-    allow_scripts = bool(
-        args.allow_pilot_scripts is True
-        or merged_base.get("pi_pilot_script_consent") is True
-        or merged_base.get("allow_pilot_execution") is True
-    )
-    resolved_mode = ExecutionMode.from_any(args.mode or merged_base.get("mode") or "Standard").value
-    requested_consent_tier = args.consent_tier or str(merged_base.get("default_consent_tier") or "BRIEF_AND_AGGREGATES")
-    resolved_gemini_transport = args.gemini_transport or str(merged_base.get("gemini_transport") or "agy")
-    resolved_gemini_model = args.gemini_model or "gemini-3.1-pro"
-    resolved_claude_model = args.claude_model or "opus"
-    resolved_memory_dir = str(Path(args.memory_dir).resolve()) if args.memory_dir else merged_base.get("memory_dir")
-
-    # Only turn on Long-Term Memory on disk when --enable-memory is explicitly passed on THIS command (R2-P1-10)
-    mem_check = LongTermMemory(
-        resolved_memory_dir,
-        data_dir=data_dir,
-        enabled=(True if args.enable_memory is True else None),
-    )
-    mem_is_active = mem_check.is_enabled()
-
-    cfg: dict[str, Any] = dict(merged_base)
-    cfg.update(
-        {
-            "data_dir": str(data_dir),
-            "mode": resolved_mode,
-            "allow_providers": (
-                args.allow_providers
-                if args.allow_providers is not None
-                else merged_base.get("allow_providers", "")
-            ),
-            "default_consent_tier": requested_consent_tier,
-            "allow_env_api_keys": args.allow_env_api_key or merged_base.get("allow_env_api_keys", ""),
-            "pi_pilot_script_consent": allow_scripts,
-            "allow_pilot_execution": allow_scripts,
-            "gemini_transport": resolved_gemini_transport,
-            "unit_column": args.unit_column or merged_base.get("unit_column"),
-            "memory_dir": resolved_memory_dir,
-            "memory_enabled": mem_is_active,
-        }
-    )
-    if args.codex_quota_exhausted:
-        cfg["codex_quota_exhausted"] = True
-    provs = cfg.setdefault("providers", {})
-    if isinstance(provs, dict):
-        g_p = provs.setdefault("gemini", {})
-        if isinstance(g_p, dict):
-            if args.gemini_transport is not None or "transport" not in g_p:
-                g_p["transport"] = resolved_gemini_transport
-            if args.gemini_model is not None or "model" not in g_p:
-                g_p["model"] = resolved_gemini_model
-        c_p = provs.setdefault("claude", {})
-        if isinstance(c_p, dict):
-            if args.claude_model is not None or "model" not in c_p:
-                c_p["model"] = resolved_claude_model
-
+    # Acquire CoordinatorLock BEFORE reading mutable state, config, or enabling memory (E-P1-14)!
     with CoordinatorLock(ws_root):
-        # Always check raw-data baseline BEFORE initializing/resuming or overwriting raw_asset_manifest.json (B-P0-6, R2-P2-1)
+        resuming_existing = False
+        prior_existing_state: dict[str, Any] | None = None
+        proj_name = validated_req_proj_name
+        if state_store.state_path.is_file():
+            prior_existing_state = state_store.load()
+            if not args.fresh_version and prior_existing_state.get("project_status") != ProjectStatus.COMPLETED.value:
+                resuming_existing = True
+            else:
+                m = re.match(r"^v(\d+)$", str(prior_existing_state.get("project_name", "v01")).strip())
+                if m and validated_req_proj_name == "v01":
+                    proj_name = f"v{int(m.group(1)) + 1:02d}"
+        proj_name = _validate_safe_project_label(proj_name)
+
+        saved_cfg: dict[str, Any] = {}
+        cfg_file = ws_root / "00_PROJECT" / "PROJECT_CONFIG.json"
+        if resuming_existing and cfg_file.is_file():
+            try:
+                loaded_c = json.loads(cfg_file.read_text(encoding="utf-8"))
+                if isinstance(loaded_c, dict):
+                    saved_cfg = loaded_c
+            except (OSError, json.JSONDecodeError):
+                saved_cfg = {}
+
+        merged_base: dict[str, Any] = dict(saved_cfg)
+        merged_base.update(extra_cfg)
+
+        allow_scripts = bool(
+            args.allow_pilot_scripts is True
+            or merged_base.get("pi_pilot_script_consent") is True
+            or merged_base.get("allow_pilot_execution") is True
+        )
+        resolved_mode = ExecutionMode.from_any(args.mode or merged_base.get("mode") or "Standard").value
+        requested_consent_tier = args.consent_tier or str(merged_base.get("default_consent_tier") or "BRIEF_AND_AGGREGATES")
+        resolved_gemini_transport = args.gemini_transport or str(merged_base.get("gemini_transport") or "agy")
+        resolved_gemini_model = args.gemini_model or "gemini-3.1-pro"
+        resolved_claude_model = args.claude_model or "opus"
+        resolved_memory_dir = str(Path(args.memory_dir).resolve()) if args.memory_dir else merged_base.get("memory_dir")
+
+        # Always check raw-data baseline with force_rehash=True BEFORE initializing/resuming or mutating memory (B-P0-6, E-P1-16)
         if (
             prior_existing_state is not None
             and prior_existing_state.get("project_status") == ProjectStatus.BLOCKED.value
@@ -819,8 +1160,34 @@ def cmd_start(args: argparse.Namespace) -> int:
             return EXIT_BLOCKED
 
         prior_baseline = _load_raw_baseline_manifest(ws_root, prior_existing_state)
+        # A registered project whose raw baseline cannot be recovered must never silently adopt a new baseline (E-P1-16)!
+        if (
+            prior_existing_state is not None
+            and prior_existing_state.get("data_versions")
+            and prior_baseline is None
+            and not args.rebaseline_raw
+        ):
+            prior_existing_state["project_status"] = ProjectStatus.BLOCKED.value
+            prior_existing_state["next_actions"] = [
+                "Raw-data baseline manifest is missing or unreadable for a registered project; "
+                "pass --rebaseline-raw only after confirming the raw files are intentional (records a new data version)."
+            ]
+            state_store.save(prior_existing_state)
+            _emit_output(
+                {
+                    "project_id": prior_existing_state.get("project_id", "UNINITIALIZED"),
+                    "status": "BLOCKED",
+                    "project_status": ProjectStatus.BLOCKED.value,
+                    "reason": "RAW_BASELINE_MISSING",
+                    "exit_code": EXIT_BLOCKED,
+                },
+                as_json=args.json,
+                human_lines=["BLOCKED: raw-data baseline missing for registered project. Pass --rebaseline-raw only if intentional."],
+            )
+            return EXIT_BLOCKED
         raw_fp = workspace.fingerprint_raw_assets(
             prior_baseline,
+            force_rehash=True,
             version_index=(len((prior_existing_state or {}).get("data_versions", [])) + 1),
         )
         if prior_baseline is not None and (raw_fp["modified_files"] or raw_fp["removed_files"]) and not args.rebaseline_raw:
@@ -846,7 +1213,92 @@ def cmd_start(args: argparse.Namespace) -> int:
             )
             return EXIT_BLOCKED
 
-        if args.fresh_version and prior_existing_state is not None:
+        # Only turn on Long-Term Memory on disk when --enable-memory is explicitly passed on THIS command (R2-P1-10)
+        mem_check = LongTermMemory(
+            resolved_memory_dir,
+            data_dir=data_dir,
+            workspace_root=ws_root,
+            enabled=(True if args.enable_memory is True else None),
+        )
+        mem_is_active = mem_check.is_enabled()
+        # Persist resolved memory directory and store_id when opted in so later env changes cannot switch stores (E1-R2-P1-02)!
+        persisted_memory_dir = (
+            str(mem_check.memory_dir)
+            if (mem_is_active or resolved_memory_dir is not None)
+            else None
+        )
+        persisted_memory_store_id = (
+            str((mem_check._load_index_raw(strict=False) or {}).get("store_id") or "")
+            if mem_is_active
+            else str(merged_base.get("memory_store_id") or "")
+        )
+        # Never silently adopt a replacement store identity on repeated start of the same project (E1-R2-P1-02 B)!
+        prior_expected_store_id = str(saved_cfg.get("memory_store_id") or "").strip()
+        prior_saved_mem_dir = str(saved_cfg.get("memory_dir") or "").strip()
+        if (
+            resuming_existing
+            and mem_is_active
+            and prior_expected_store_id
+            and not args.memory_dir
+            and persisted_memory_store_id.strip() != prior_expected_store_id
+        ):
+            raise OrchestrationError(
+                f"Bound Long-Term Memory store_id changed ('{prior_expected_store_id}' -> "
+                f"'{persisted_memory_store_id.strip() or 'MISSING'}'); pass an explicit --memory-dir to switch stores "
+                "deliberately (E1-R2-P1-02)."
+            )
+        explicit_memory_store_switched = bool(
+            resuming_existing
+            and args.memory_dir
+            and (
+                (prior_expected_store_id and persisted_memory_store_id.strip() != prior_expected_store_id)
+                or (prior_saved_mem_dir and str(persisted_memory_dir or "").strip() != prior_saved_mem_dir)
+            )
+        )
+
+        _u_ids_early, _u_span_early, _u_type_early, _u_periods_early, resolved_canon_u_col = _extract_design_unit_meta_with_col(
+            workspace,
+            args.unit_column or merged_base.get("unit_column"),
+        )
+        effective_unit_col = args.unit_column or merged_base.get("unit_column") or resolved_canon_u_col
+
+        cfg: dict[str, Any] = dict(merged_base)
+        cfg.update(
+            {
+                "data_dir": str(data_dir),
+                "mode": resolved_mode,
+                "allow_providers": (
+                    args.allow_providers
+                    if args.allow_providers is not None
+                    else merged_base.get("allow_providers", "")
+                ),
+                "default_consent_tier": requested_consent_tier,
+                "allow_env_api_keys": args.allow_env_api_key or merged_base.get("allow_env_api_keys", ""),
+                "pi_pilot_script_consent": allow_scripts,
+                "allow_pilot_execution": allow_scripts,
+                "gemini_transport": resolved_gemini_transport,
+                "unit_column": effective_unit_col,
+                "memory_dir": persisted_memory_dir,
+                "memory_store_id": persisted_memory_store_id,
+                "memory_enabled": mem_is_active,
+            }
+        )
+        if args.codex_quota_exhausted:
+            cfg["codex_quota_exhausted"] = True
+        provs = cfg.setdefault("providers", {})
+        if isinstance(provs, dict):
+            g_p = provs.setdefault("gemini", {})
+            if isinstance(g_p, dict):
+                if args.gemini_transport is not None or "transport" not in g_p:
+                    g_p["transport"] = resolved_gemini_transport
+                if args.gemini_model is not None or "model" not in g_p:
+                    g_p["model"] = resolved_gemini_model
+            c_p = provs.setdefault("claude", {})
+            if isinstance(c_p, dict):
+                if args.claude_model is not None or "model" not in c_p:
+                    c_p["model"] = resolved_claude_model
+
+        if not resuming_existing and prior_existing_state is not None:
             _archive_prior_version_dirs_preserving_ledgers(
                 ws_root,
                 str(prior_existing_state.get("project_name", "v01")),
@@ -881,8 +1333,9 @@ def cmd_start(args: argparse.Namespace) -> int:
             state.setdefault("data_versions", []).append(raw_fp)
 
         governance = PIGovernance(ws_root, state_store=state_store, ledgers=ledgers)
+        cur_pid = str(state.get("project_id") or "")
 
-        # Gate ROW_LEVEL provider consent (global AND per-provider in --config-json) on scoped Decision G (R2-P0-2, B-P1-13)
+        # Gate ROW_LEVEL provider consent (global AND per-provider in --config-json) on scoped Decision G (R2-P0-2, R3-P1-4)
         any_row_level_requested = cfg.get("default_consent_tier") == "ROW_LEVEL"
         if isinstance(cfg.get("providers"), dict):
             for pmeta in cfg["providers"].values():
@@ -895,6 +1348,7 @@ def cmd_start(args: argparse.Namespace) -> int:
                 category=DecisionCategory.DECISION_G,
                 required_grant="ROW_LEVEL_CONSENT",
                 target_id="PROVIDER_PACKETS",
+                project_id=cur_pid,
             )
             if dec_g_row is None:
                 if cfg.get("default_consent_tier") == "ROW_LEVEL":
@@ -936,12 +1390,13 @@ def cmd_start(args: argparse.Namespace) -> int:
                         scope_ids=["PROVIDER_PACKETS"],
                     )
 
-        # Gate --allow-env-api-key metered API billing on an approved Decision D (B-P1-13)
+        # Gate --allow-env-api-key metered API billing on an approved Decision D (B-P1-13, R3-P1-4)
         if str(cfg.get("allow_env_api_keys") or "").strip():
             dec_d_api = PIGovernance.check_authorization(
                 ledgers,
                 category=DecisionCategory.DECISION_D,
                 required_grant="PAID_API_KEY_CONSENT",
+                project_id=cur_pid,
             )
             if dec_d_api is None:
                 requested_keys_str = str(cfg.get("allow_env_api_keys")).strip()
@@ -985,9 +1440,27 @@ def cmd_start(args: argparse.Namespace) -> int:
         registry = AdapterRegistry(cfg, workspace_root=ws_root)
         state["available_agents"] = registry.probe_all()
 
-        if mem_check.is_enabled() and not resuming_existing:
+        former_store_placeholders: list[str] = []
+        prior_reused_warnings: list[str] = list((state.get("memory_sync") or {}).get("reused_data_warnings") or [])
+        authoritative_cached_scan: dict[str, Any] | None = None
+        authoritative_pi_matches: list[str] = []
+        authoritative_reused_warnings: list[str] = []
+        if explicit_memory_store_switched:
+            # Invalidate former store's record IDs while preserving historical exposure provenance (E1-R2-P1-02)!
+            old_sw_matches = [str(r) for r in ((state.get("memory_sync") or {}).get("startup_pi_matches") or [])]
+            former_store_placeholders = [
+                r if (r.startswith("UNAVAILABLE_") or r == "HOST_DECLARED_MEMORY_EXPOSURE") else f"UNAVAILABLE_FORMER_STORE_MATCH_{idx_sw:03d}"
+                for idx_sw, r in enumerate(old_sw_matches, start=1)
+            ]
+            state.setdefault("memory_sync", {})["startup_pi_matches"] = list(former_store_placeholders)
+            for stale_sc in ("memory_startup_scan.json", "memory_startup_pi_report.md"):
+                (ws_root / "_internal" / stale_sc).unlink(missing_ok=True)
+            if (state.get("frozen_proposals") or {}).get("cycle_1_closed") is not True:
+                (ws_root / "_internal" / "released_memory_candidates.json").unlink(missing_ok=True)
+
+        if mem_check.is_enabled() and (not resuming_existing or explicit_memory_store_switched):
             hdr_vars, tot_rows, scanned_names = _scan_structure_headers_and_rows(workspace)
-            if scanned_names:
+            if scanned_names and not resuming_existing:
                 ledgers.append_look(
                     kind="PHASE0_STRUCTURE_ONLY_HEADER_SCAN",
                     partition="raw_headers_only",
@@ -996,20 +1469,33 @@ def cmd_start(args: argparse.Namespace) -> int:
                     result_visible=False,
                     summary="Phase 0 structure-only header scan for PI startup memory matching (outcomes withheld).",
                 )
-            unit_ids_found, temporal_span_found = _extract_design_unit_ids_and_span(
+            unit_ids_found, temporal_span_found, detected_utype, periods_cnt = _extract_design_unit_meta(
                 workspace,
                 str(cfg.get("unit_column") or "") or None,
             )
             ds_mem_prof = build_dataset_memory_profile(
                 hdr_vars,
                 row_count=tot_rows,
+                unit_ids=unit_ids_found,
+                independent_unit_type=detected_utype,
                 n_independent_units=(len(unit_ids_found) if unit_ids_found else None),
+                temporal_periods=periods_cnt,
+                temporal_span=temporal_span_found,
+                explicit_unit_column=(str(cfg.get("unit_column") or "") or None),
             )
+            tabular_shas = [
+                str(m["sha256"])
+                for rel_k, m in (raw_fp.get("files") or {}).items()
+                if isinstance(m, dict)
+                and m.get("sha256")
+                and Path(str(rel_k)).suffix.lower() in {".csv", ".tsv", ".xlsx"}
+            ]
             mem_scan = mem_check.startup_scan_for_pi(
                 ds_mem_prof,
                 asset_fingerprint={
                     "manifest_sha256": raw_fp["manifest_sha256"],
                     "file_hashes": [m["sha256"] for m in raw_fp.get("files", {}).values()],
+                    "tabular_file_hashes": tabular_shas,
                     "row_count": tot_rows,
                     "unit_ids": unit_ids_found,
                     "temporal_span": temporal_span_found,
@@ -1018,28 +1504,112 @@ def cmd_start(args: argparse.Namespace) -> int:
                 current_project_id=state["project_id"],
                 workspace_root=ws_root,
             )
-            atomic_write_json(
-                ws_root / "_internal" / "memory_startup_scan.json",
-                {k: v for k, v in mem_scan.items() if k != "pi_report_markdown"},
-            )
+            # Explicit allow-list for pre-freeze startup cache (withholds question statements, anomaly narratives & rejection prose, E-P1-12)!
+            q_allow_keys = {
+                "record_id",
+                "table",
+                "confidentiality",
+                "verdict",
+                "satisfied",
+                "missing",
+                "uncertain",
+                "rarity_score",
+                "dataset_independence",
+            }
+            anom_allow_keys = {"record_id", "verdict", "satisfied", "missing", "uncertain", "rarity_score"}
+            trap_allow_keys = {"record_id", "advisory_kind", "scope_limits"}
+            sanitized_q_matches = [
+                {mk: mv for mk, mv in m.items() if mk in q_allow_keys}
+                for m in (mem_scan.get("question_matches") or [])
+                if isinstance(m, dict)
+            ]
+            cached_scan_payload = {
+                "enabled": bool(mem_scan.get("enabled", True)),
+                "memory_store_id": str(mem_scan.get("memory_store_id") or ""),
+                "current_project_id": mem_scan.get("current_project_id"),
+                "independence_check": mem_scan.get("independence_check") or {},
+                "question_matches": sanitized_q_matches,
+                "matched_questions": list(sanitized_q_matches),
+                "anomaly_matches": [
+                    {ak: av for ak, av in am.items() if ak in anom_allow_keys}
+                    for am in (mem_scan.get("anomaly_matches") or [])
+                    if isinstance(am, dict)
+                ],
+                "trap_advisories": [
+                    {tk: tv for tk, tv in tr.items() if tk in trap_allow_keys}
+                    for tr in (mem_scan.get("trap_advisories") or [])
+                    if isinstance(tr, dict)
+                ],
+                "pi_report_relpath": mem_scan.get("pi_report_relpath"),
+            }
+            atomic_write_json(ws_root / "_internal" / "memory_startup_scan.json", cached_scan_payload)
             ind_chk = mem_scan.get("independence_check") or {}
             if ind_chk.get("status") == "NOT_INDEPENDENT":
-                inh_cnt = max(1, int(ind_chk.get("inherited_looks", 1)))
-                for idx_inh in range(1, inh_cnt + 1):
+                existing_orig_tids = {
+                    str(lk.get("task_id") or "")
+                    for lk in ledgers.read_all("looks")
+                    if lk.get("kind") == "INHERITED_PRIOR_PROJECT_LOOK"
+                }
+                existing_unres_cnt = sum(
+                    1
+                    for lk in ledgers.read_all("looks")
+                    if lk.get("kind") == "INHERITED_PRIOR_PROJECT_LOOK"
+                    and str(lk.get("task_id") or "") == "ORIG_LOOK:LEGACY_AGGREGATE_UNRESOLVED"
+                )
+                inh_events = [ev for ev in (ind_chk.get("inherited_look_events") or []) if isinstance(ev, dict)]
+                inh_cnt = int(ind_chk.get("inherited_looks", len(inh_events)))
+                if inh_events:
+                    for idx_inh, ev_inh in enumerate(inh_events, start=1):
+                        safe_lid = str(ev_inh.get("look_id") or f"PRIOR_LOOK_{idx_inh:04d}")
+                        orig_tid = f"ORIG_LOOK:{safe_lid}"
+                        if orig_tid in existing_orig_tids:
+                            continue
+                        existing_orig_tids.add(orig_tid)
+                        ledgers.append_look(
+                            kind="INHERITED_PRIOR_PROJECT_LOOK",
+                            partition=str(ev_inh.get("partition") or "discovery"),
+                            variables=list(ev_inh.get("variables") or ["*"]),
+                            data_lineage_ids=list(ev_inh.get("data_lineage_ids") or ["discovery"]),
+                            task_id=orig_tid,
+                            result_visible=True,
+                            summary=f"Inherited prior-project look {idx_inh}/{len(inh_events)} ({safe_lid}) from overlapping dataset in Long-Term Memory (D46).",
+                        )
+                # Use reconciled lower-bound unresolved_aggregate_looks gap instead of adding agg_floor to identifiable events (E-P0-05 D)!
+                unresolved_agg = int(ind_chk.get("unresolved_aggregate_looks", max(0, inh_cnt - len(inh_events))))
+                if unresolved_agg == 0 and ind_chk.get("exposure_unknown") and not inh_events:
+                    unresolved_agg = 1
+                add_unres = max(0, unresolved_agg - existing_unres_cnt)
+                for idx_inh in range(1, add_unres + 1):
                     ledgers.append_look(
                         kind="INHERITED_PRIOR_PROJECT_LOOK",
-                        partition="discovery",
+                        partition="all",
                         variables=["*"],
-                        data_lineage_ids=["discovery", "holdout"],
+                        data_lineage_ids=["*"],
+                        task_id="ORIG_LOOK:LEGACY_AGGREGATE_UNRESOLVED",
                         result_visible=True,
-                        summary=f"Inherited prior-project look {idx_inh}/{inh_cnt} from overlapping dataset in Long-Term Memory (D46).",
+                        visibility_status="PENDING",
+                        summary=(
+                            f"Inherited unresolved aggregate prior-project exposure {idx_inh}/{add_unres} "
+                            "(exposure_unknown=true; original event IDs, variables and dataset version unavailable; "
+                            "unseen-data determinations stay blocked until resolved) (D46)."
+                        ),
                     )
             state["memory_sync"]["enabled"] = True
             state["memory_sync"]["memory_dir_configured"] = True
-            state["memory_sync"]["startup_pi_matches"] = [
-                m["record_id"] for m in (mem_scan.get("question_matches") or [])
-            ]
-            state["memory_sync"]["reused_data_warnings"] = list(ind_chk.get("warnings") or [])
+            new_match_ids = [m["record_id"] for m in (mem_scan.get("question_matches") or []) if m.get("record_id")]
+            merged_matches: list[str] = []
+            for mid_item in [*former_store_placeholders, *new_match_ids]:
+                if mid_item not in merged_matches:
+                    merged_matches.append(mid_item)
+            state["memory_sync"]["startup_pi_matches"] = merged_matches
+            merged_warns: list[str] = []
+            for w_item in [*prior_reused_warnings, *(ind_chk.get("warnings") or [])]:
+                if w_item and w_item not in merged_warns:
+                    merged_warns.append(w_item)
+            state["memory_sync"]["reused_data_warnings"] = merged_warns
+            authoritative_cached_scan = dict(cached_scan_payload)
+            authoritative_pi_matches = list(merged_matches)
+            authoritative_reused_warnings = list(merged_warns)
         elif not mem_check.is_enabled():
             state["memory_sync"]["enabled"] = False
 
@@ -1061,9 +1631,15 @@ def cmd_start(args: argparse.Namespace) -> int:
             packager=packager,
             config=cfg,
         )
+        # Always supply initialized state when PhaseController is absent so offline Phase 0-1 fallback never crashes (E-P0-08)!
+        pass_state_to_driver = (
+            state
+            if (resuming_existing or controller is None or not hasattr(controller, "run_autonomous_pipeline"))
+            else None
+        )
         state, exit_code = _run_phase_controller_or_local_phase1(
             controller=controller,
-            state=state if resuming_existing else None,
+            state=pass_state_to_driver,
             workspace=workspace,
             state_store=state_store,
             ledgers=ledgers,
@@ -1073,6 +1649,25 @@ def cmd_start(args: argparse.Namespace) -> int:
             mode=resolved_mode,
             max_phase=int(args.advance_to_phase),
         )
+        if authoritative_cached_scan is not None:
+            # Preserve cmd_start's full CSV/TSV/XLSX unit-ID + temporal-span reuse scan and E-P1-12 allow-list scrubbing
+            # so PhaseController's header-only fallback never overwrites _internal/memory_startup_scan.json!
+            authoritative_cached_scan["current_project_id"] = state["project_id"]
+            atomic_write_json(ws_root / "_internal" / "memory_startup_scan.json", authoritative_cached_scan)
+            ms_post = state.setdefault("memory_sync", {})
+            ms_post["enabled"] = True
+            ms_post["memory_dir_configured"] = True
+            comb_matches: list[str] = []
+            for mid_p in [*authoritative_pi_matches, *(ms_post.get("startup_pi_matches") or [])]:
+                if mid_p and mid_p not in comb_matches:
+                    comb_matches.append(str(mid_p))
+            ms_post["startup_pi_matches"] = comb_matches
+            comb_warns: list[str] = []
+            for w_p in [*authoritative_reused_warnings, *(ms_post.get("reused_data_warnings") or [])]:
+                if w_p and w_p not in comb_warns:
+                    comb_warns.append(str(w_p))
+            ms_post["reused_data_warnings"] = comb_warns
+            state_store.save(state)
 
     payload = {
         "project_id": state["project_id"],
@@ -1131,6 +1726,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_resume(args: argparse.Namespace) -> int:
     ws_root, data_dir, cfg = _resolve_workspace_and_config(args.workspace, args.data_dir)
+    cfg = _merge_resume_runtime_config(cfg, _load_extra_config_json(getattr(args, "config_json", None)))
     workspace = WorkspaceManager(data_dir, ws_root)
     ledgers = LedgerStore(ws_root)
     state_store = StateStore(ws_root, ledgers=ledgers)
@@ -1159,29 +1755,50 @@ def cmd_resume(args: argparse.Namespace) -> int:
             )
             return EXIT_BLOCKED
 
-        paused_hit, inbox_notes, inbox_rejected = _consume_inbox_commands(
-            ws_root, state, state_store, governance, scheduler
-        )
-        if paused_hit:
+        # Mandatory raw-data integrity verification BEFORE processing queued inbox pause so altered raw files are never bypassed (E-P1-16)!
+        baseline = _load_raw_baseline_manifest(ws_root, state)
+        if baseline is None and state.get("data_versions") and not args.rebaseline_raw:
+            state["project_status"] = ProjectStatus.BLOCKED.value
+            state["next_actions"] = [
+                "Raw data integrity failure on resume: authoritative raw_asset_manifest.json is missing or corrupted."
+            ]
+            state_store.save(state)
             _emit_output(
                 {
                     "project_id": state["project_id"],
-                    "project_status": state["project_status"],
-                    "notes": inbox_notes,
-                    "inbox_rejected": inbox_rejected,
+                    "current_phase": state["current_phase"],
+                    "project_status": ProjectStatus.BLOCKED.value,
+                    "exit_code": EXIT_BLOCKED,
                 },
                 as_json=args.json,
-                human_lines=[f"Paused per control inbox: {inbox_notes}"],
+                human_lines=["BLOCKED on resume: authoritative raw-asset baseline manifest is missing or corrupted."],
             )
-            return EXIT_OK
-
-        baseline = _load_raw_baseline_manifest(ws_root, state)
-        if baseline is not None and data_dir.is_dir():
+            return EXIT_BLOCKED
+        if (baseline is not None or args.rebaseline_raw or state.get("data_versions")) and not data_dir.is_dir():
+            state["project_status"] = ProjectStatus.BLOCKED.value
+            state["next_actions"] = [
+                f"Raw data integrity failure on resume: bound data_dir '{data_dir}' is missing or deleted."
+            ]
+            state_store.save(state)
+            _emit_output(
+                {
+                    "project_id": state["project_id"],
+                    "current_phase": state["current_phase"],
+                    "project_status": ProjectStatus.BLOCKED.value,
+                    "removed": sorted(((baseline or {}).get("files") or {}).keys()),
+                    "exit_code": EXIT_BLOCKED,
+                },
+                as_json=args.json,
+                human_lines=[f"BLOCKED on resume: raw data directory '{data_dir}' is missing or deleted."],
+            )
+            return EXIT_BLOCKED
+        if (baseline is not None or args.rebaseline_raw) and data_dir.is_dir():
             latest_fp = workspace.fingerprint_raw_assets(
                 baseline,
+                force_rehash=True,
                 version_index=len(state.get("data_versions", [])) + 1,
             )
-            if (latest_fp["modified_files"] or latest_fp["removed_files"]) and not args.rebaseline_raw:
+            if baseline is not None and (latest_fp["modified_files"] or latest_fp["removed_files"]) and not args.rebaseline_raw:
                 state["project_status"] = ProjectStatus.BLOCKED.value
                 state["next_actions"] = [
                     f"Raw data integrity failure on resume: modified={latest_fp['modified_files']}, removed={latest_fp['removed_files']}"
@@ -1202,7 +1819,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
                     ],
                 )
                 return EXIT_BLOCKED
-            if latest_fp["added_files"] or args.rebaseline_raw:
+            if baseline is None or latest_fp["added_files"] or args.rebaseline_raw:
                 atomic_write_json(ws_root / "_internal" / "raw_asset_manifest.json", latest_fp)
                 if args.rebaseline_raw and state.get("project_status") == ProjectStatus.BLOCKED.value:
                     state["project_status"] = PHASE_DEFAULT_STATUS.get(
@@ -1220,6 +1837,34 @@ def cmd_resume(args: argparse.Namespace) -> int:
                         "modified_files": latest_fp["modified_files"],
                     }
                 )
+                state_store.save(state)
+            elif latest_fp.get("mtime_touched_only"):
+                updated_base = dict(baseline)
+                if isinstance(updated_base.get("files"), dict):
+                    updated_files = dict(updated_base["files"])
+                    for rel_touch in latest_fp["mtime_touched_only"]:
+                        if rel_touch in updated_files and rel_touch in latest_fp["files"]:
+                            entry_cp = dict(updated_files[rel_touch])
+                            entry_cp["mtime_ns"] = latest_fp["files"][rel_touch]["mtime_ns"]
+                            updated_files[rel_touch] = entry_cp
+                    updated_base["files"] = updated_files
+                    atomic_write_json(ws_root / "_internal" / "raw_asset_manifest.json", updated_base)
+
+        paused_hit, inbox_notes, inbox_rejected = _consume_inbox_commands(
+            ws_root, state, state_store, governance, scheduler
+        )
+        if paused_hit:
+            _emit_output(
+                {
+                    "project_id": state["project_id"],
+                    "project_status": state["project_status"],
+                    "notes": inbox_notes,
+                    "inbox_rejected": inbox_rejected,
+                },
+                as_json=args.json,
+                human_lines=[f"Paused per control inbox: {inbox_notes}"],
+            )
+            return EXIT_OK
 
         if state["project_status"] == ProjectStatus.PAUSED.value:
             disc = state.get("execution_disclosure") or {}
@@ -1238,7 +1883,69 @@ def cmd_resume(args: argparse.Namespace) -> int:
             state_store.save(state)
 
         registry = AdapterRegistry(cfg, workspace_root=ws_root)
-        mem = LongTermMemory(cfg.get("memory_dir"), data_dir=data_dir if data_dir.is_dir() else None)
+        mem = LongTermMemory(
+            cfg.get("memory_dir"),
+            data_dir=(data_dir if data_dir.is_dir() else None),
+            workspace_root=ws_root,
+        )
+        expected_store_id = str(cfg.get("memory_store_id") or "").strip()
+        if expected_store_id and mem.is_enabled():
+            actual_store_id = str((mem._load_index_raw(strict=False) or {}).get("store_id") or "").strip()
+            if actual_store_id != expected_store_id:
+                raise OrchestrationError(
+                    f"Bound Long-Term Memory store_id changed ('{expected_store_id}' -> '{actual_store_id or 'MISSING'}'); "
+                    "pass explicit --memory-dir on start to switch stores (E1-R2-P1-02)."
+                )
+        # Drop cached startup matches whose memory records were purged/superseded/closed OR come from a different store_id (E-P1-12, E1-R2-P1-02)!
+        ms_resume = state.get("memory_sync")
+        actual_live_store_id = (
+            str((mem._load_index_raw(strict=False) or {}).get("store_id") or "").strip()
+            if mem.is_enabled()
+            else ""
+        )
+        scan_cache_p = ws_root / "_internal" / "memory_startup_scan.json"
+        scan_cache: dict[str, Any] | None = None
+        if scan_cache_p.is_file():
+            try:
+                loaded_sc = json.loads(scan_cache_p.read_text(encoding="utf-8"))
+                if isinstance(loaded_sc, dict):
+                    scan_cache = loaded_sc
+            except (OSError, json.JSONDecodeError):
+                scan_cache = None
+        scan_store_mismatch = bool(
+            scan_cache is not None
+            and (
+                not actual_live_store_id
+                or str(scan_cache.get("memory_store_id") or "").strip() != actual_live_store_id
+            )
+        )
+        if isinstance(ms_resume, dict) and (ms_resume.get("startup_pi_matches") or scan_store_mismatch):
+            live_mem_ids: set[str] = set()
+            if mem.is_enabled() and not scan_store_mismatch:
+                for tbl_r in ("scientific_questions", "data_gaps", "research_opportunities"):
+                    for rec_r in mem.active_records(tbl_r, current_project_id=str(state.get("project_id") or "") or None):
+                        rid_r = str(rec_r.get("record_id") or "").strip()
+                        if rid_r:
+                            live_mem_ids.add(rid_r)
+            old_matches = [str(r) for r in (ms_resume.get("startup_pi_matches") or [])]
+            kept_matches = [
+                r
+                if (r in live_mem_ids or r.startswith("UNAVAILABLE_") or r == "HOST_DECLARED_MEMORY_EXPOSURE")
+                else f"UNAVAILABLE_MEMORY_MATCH_{i_m:03d}"
+                for i_m, r in enumerate(old_matches, start=1)
+            ]
+            if kept_matches != old_matches or scan_store_mismatch:
+                ms_resume["startup_pi_matches"] = kept_matches
+                if isinstance(scan_cache, dict):
+                    for qm_key in ("question_matches", "matched_questions"):
+                        if isinstance(scan_cache.get(qm_key), list):
+                            scan_cache[qm_key] = [
+                                m
+                                for m in scan_cache[qm_key]
+                                if isinstance(m, dict) and str(m.get("record_id") or "") in live_mem_ids
+                            ]
+                    atomic_write_json(scan_cache_p, scan_cache)
+                state_store.save(state)
         controller = _try_instantiate_phase_controller(
             workspace=workspace,
             state_store=state_store,
@@ -1316,6 +2023,8 @@ def cmd_explore(args: argparse.Namespace) -> int:
 
     with CoordinatorLock(ws_root):
         state = state_store.load()
+        if state.get("project_status") == ProjectStatus.BLOCKED.value:
+            raise RawDataModifiedError("Workspace is BLOCKED due to raw data modification or deletion.")
         usage = state.get("resource_usage") or {}
         limits = BudgetLimits.from_dict(usage.get("limits") or BudgetLimits.for_mode("Standard").to_dict())
         wall_used = float(usage.get("wall_clock_s", 0.0))
@@ -1329,11 +2038,13 @@ def cmd_explore(args: argparse.Namespace) -> int:
                 and str(t.get("partition") or "discovery") == "discovery"
             ]
         )
+        wall_remaining = float(limits.max_wall_clock_s) - wall_used
+        cpu_remaining = float(limits.max_wall_clock_s) - pilot_cpu_used
+        rem_allowance_s = min(wall_remaining, cpu_remaining)
         if (
             not args.register_plan_only
             and (
-                wall_used >= limits.max_wall_clock_s
-                or pilot_cpu_used >= limits.max_wall_clock_s
+                rem_allowance_s < 1.0
                 or (not is_confirmatory and executed_pilots_cnt >= limits.max_pilot_tests)
             )
         ):
@@ -1345,6 +2056,13 @@ def cmd_explore(args: argparse.Namespace) -> int:
                     if isinstance(d, dict)
                     and d.get("category") == DecisionCategory.DECISION_D.value
                     and d.get("status", "PENDING") == "PENDING"
+                    and "BUDGET_EXPAND" in (d.get("requested_grants") or [])
+                    # Unscoped budget decisions are NOT treated as pilot-applicable; require explicit PILOT_BUDGET/GLOBAL/question scope (E-P1-21)!
+                    and (
+                        "PILOT_BUDGET" in (d.get("scope_ids") or [])
+                        or "GLOBAL" in (d.get("scope_ids") or [])
+                        or (args.question and args.question in (d.get("scope_ids") or []))
+                    )
                 ),
                 None,
             )
@@ -1361,6 +2079,7 @@ def cmd_explore(args: argparse.Namespace) -> int:
                         {"option_id": "Opt_HOLD", "label": "Keep cap (HOLD)", "description": "Stop opening additional pilots"},
                     ],
                     requested_grants=["BUDGET_EXPAND"],
+                    scope_ids=["PILOT_BUDGET"],
                 )
                 dec_id = rec.decision_id
             _emit_output(
@@ -1376,7 +2095,6 @@ def cmd_explore(args: argparse.Namespace) -> int:
             if isinstance(q, dict) and q.get("question_id")
         }
 
-        is_confirmatory = bool(args.confirm_holdout or args.independent_data_dir)
         target_partition = (
             "independent"
             if args.independent_data_dir
@@ -1384,20 +2102,69 @@ def cmd_explore(args: argparse.Namespace) -> int:
         )
         custom_code = Path(args.script_file).read_text(encoding="utf-8") if args.script_file else None
 
-        # On confirmatory execution (not --register-plan-only), load the pre-registered plan & script (R2-P1-1)
+        # On confirmatory execution (not --register-plan-only), load the pre-registered plan & script and enforce exact CLI digest parity (R2-P1-1, E-P1-18)
         if is_confirmatory and not args.register_plan_only:
             reg_plan_dict, locked_script_code = pilot_runner.load_registered_plan(
                 partition=target_partition,
                 test_id=args.test_id,
                 question_id=args.question,
+                project_id=str(state.get("project_id") or ""),
             )
+            if custom_code is not None and sha256_text(custom_code) != sha256_text(locked_script_code):
+                raise HoldoutViolationError(
+                    "Confirmatory --script-file SHA-256 mismatches pre-registered locked script; "
+                    "confirmatory replacement scripts are forbidden (E-P1-18)."
+                )
+            spec_dict = dict(reg_plan_dict)
+            spec_dict.pop("plan_revision", None)
+            spec_dict.pop("run_revision", None)
             if args.pilot_spec_json:
-                spec_dict = _load_extra_config_json(args.pilot_spec_json)
-                spec_dict.setdefault("test_id", reg_plan_dict["test_id"])
-                spec_dict["partition"] = target_partition
-            else:
-                spec_dict = dict(reg_plan_dict)
-            run_code = custom_code if custom_code is not None else locked_script_code
+                caller_spec = _load_extra_config_json(args.pilot_spec_json)
+                caller_spec.pop("plan_revision", None)
+                caller_spec.pop("run_revision", None)
+                caller_spec.setdefault("test_id", reg_plan_dict["test_id"])
+                caller_spec["partition"] = target_partition
+                locked_fields = (
+                    "test_id",
+                    "question_id",
+                    "hypothesis",
+                    "competing_explanations",
+                    "expected_observations",
+                    "primary_metric",
+                    "data_requirements",
+                    "negative_control",
+                    "validation_design",
+                    "stop_condition",
+                    "parent_test_id",
+                    "estimand_version",
+                    "decision_rule",
+                    "expected_direction",
+                    "equivalence_bound",
+                    "table_name",
+                    "driver_col",
+                    "response_col",
+                    "target_level",
+                    "block_col",
+                )
+                for lf in locked_fields:
+                    if lf in caller_spec and caller_spec[lf] is not None and lf in reg_plan_dict:
+                        if caller_spec[lf] != reg_plan_dict[lf]:
+                            raise HoldoutViolationError(
+                                f"Confirmatory execution cannot modify frozen registered field '{lf}' "
+                                f"(registered={reg_plan_dict[lf]!r}, supplied={caller_spec[lf]!r})."
+                            )
+            for opt_k, opt_v in (
+                ("table_name", args.table_name),
+                ("driver_col", args.driver_col),
+                ("response_col", args.response_col),
+                ("target_level", args.target_level),
+            ):
+                if opt_v and reg_plan_dict.get(opt_k) and str(opt_v) != str(reg_plan_dict.get(opt_k)):
+                    raise HoldoutViolationError(
+                        f"Confirmatory execution cannot override frozen registered '{opt_k}' "
+                        f"(registered={reg_plan_dict.get(opt_k)!r}, supplied={opt_v!r})."
+                    )
+            run_code = locked_script_code
         else:
             if args.pilot_spec_json:
                 spec_dict = _load_extra_config_json(args.pilot_spec_json)
@@ -1412,6 +2179,11 @@ def cmd_explore(args: argparse.Namespace) -> int:
                 if is_confirmatory:
                     spec_dict["partition"] = target_partition
             else:
+                if is_confirmatory and custom_code is None and not (args.driver_col and args.response_col):
+                    raise OrchestrationError(
+                        "Confirmatory plan registration requires --pilot-spec-json, --script-file, "
+                        "or explicit --driver-col and --response-col (no heuristic column guessing)."
+                    )
                 if not known_cands:
                     raise OrchestrationError(
                         "No candidate questions exist in RESEARCH_STATE.json yet; complete Phase 3 or pass --pilot-spec-json."
@@ -1422,32 +2194,111 @@ def cmd_explore(args: argparse.Namespace) -> int:
                 q_obj = known_cands[qid]
                 q_est_ver = int(q_obj.get("estimand_version", 1))
                 q_unit = str(q_obj.get("independent_unit") or cfg.get("unit_column") or "independent_unit")
+                q_est_def = str(q_obj.get("estimand") or q_obj.get("primary_metric") or "").strip().lower()
+                # Require an explicit, unambiguous mapping to a supported built-in OLS linear slope or Pearson correlation
+                # estimand AND matching comparison level whenever auto-generating spec_dict (E-P1-19)!
+                unsupported_estimand_re = re.compile(
+                    r"\b(?:covariance|covary|spearman|kendall|intraclass|icc|robust|theil|sen|huber|bisquare|tukey|"
+                    r"deming|rma|orthogonal|wls|gls|ridge|lasso|bayesian|glmm|lmm|gamm|autoregressive|ar1|arma|arima|"
+                    r"mantel|procrustes|multivariable|multivariate|hysteresis|loop[_ ]area|logistic|poisson|binomial|"
+                    r"cox|survival|random[_ ]forest|xgboost|neural|structural[_ ]equation|ordination|permanova|anova|"
+                    r"piecewise|breakpoint|threshold|quadratic|polynomial|nonlinear|non-linear|spline|gam|median|medians|"
+                    r"quantile|quantiles|percentile|percentiles|iqr|variance|variances|ratio|ratios|odds|hazard)\b"
+                    r"|(?:rank|partial|semipartial|canonical)[_\s-]+(?:correlation|corr|regression|slope)"
+                    r"|(?:major|reduced[_\s-]+major|standardized[_\s-]+major)[_\s-]+axis"
+                    r"|(?:total|weighted|generalized)[_\s-]+least[_\s-]+squares"
+                    r"|weighted[_\s-]+(?:regression|slope|correlation)"
+                    r"|elastic[_\s-]+net"
+                    r"|(?:mixed|random)[_\s-]+(?:effect|effects|model|regression|slope|intercept)"
+                    r"|spatial[_\s-]+(?:lag|error|regression|sar|car)"
+                    r"|multiple[_\s-]+regression"
+                    r"|difference\s+in\s+(?:mean|means|median|medians|quantile|variance|proportion)"
+                    r"|(?:treatment|group)\s+(?:contrast|difference)",
+                    re.IGNORECASE,
+                )
+                has_positive_slope = bool(
+                    re.search(
+                        r"\b(?:slope|(?:ols|ordinary[_\s-]+least[_\s-]+squares|simple[_\s-]+linear|linear)[_\s-]+regression)\b",
+                        q_est_def,
+                    )
+                )
+                has_positive_corr = bool(
+                    re.search(r"\b(?:pearson[_\s-]+)?(?:linear[_\s-]+)?(?:correlation|corr)\b", q_est_def)
+                )
+                est_mentions_within = bool(re.search(r"\bwithin\b", q_est_def))
+                est_mentions_between = bool(re.search(r"\bbetween\b", q_est_def))
+                ambiguous_level = bool(
+                    not args.target_level and (est_mentions_within and est_mentions_between)
+                )
+                contradictory_level = bool(
+                    (args.target_level == "within_unit" and est_mentions_between and not est_mentions_within)
+                    or (args.target_level == "between_unit" and est_mentions_within and not est_mentions_between)
+                )
+                if (
+                    not q_est_def
+                    or bool(unsupported_estimand_re.search(q_est_def))
+                    or (has_positive_slope == has_positive_corr)
+                    or ambiguous_level
+                    or contradictory_level
+                ):
+                    raise OrchestrationError(
+                        f"Automatic pilot generation requires an unambiguous OLS linear slope or Pearson correlation estimand "
+                        f"with matching comparison level; candidate '{qid}' estimand ('{q_obj.get('estimand')}') is unsupported "
+                        "or conflicts with --target-level, requiring explicit --pilot-spec-json (E-P1-19)."
+                    )
+                wants_slope = has_positive_slope
                 next_num = len(ledgers.read_all("tests")) + 1
                 tid_val = args.test_id or (
                     f"CONF_{qid}_v{q_est_ver}_{target_partition.upper()}"
                     if is_confirmatory
                     else f"TEST_{qid}_{next_num:02d}"
                 )
+                eff_level = str(args.target_level or ("between_unit" if "between" in q_est_def and "within" not in q_est_def else "within_unit"))
+                if eff_level == "between_unit":
+                    comp_expl = ["H0_no_between_unit_gradient", "H1_between_unit_mechanism"]
+                    exp_obs = (
+                        {"H0": "slope_between ~= 0", "H1": "slope_between != 0"}
+                        if wants_slope
+                        else {"H0": "r_between ~= 0", "H1": "r_between != 0"}
+                    )
+                    prim_metric = "between_unit_ols_slope" if wants_slope else "between_unit_mean_correlation"
+                    nc_threat = "unit_label_exchangeability_under_null"
+                    val_design = f"{target_partition.capitalize()}-partition unit-mean contrast + unit permutation"
+                else:
+                    comp_expl = ["H0_between_unit_sorting", "H1_within_unit_mechanism"]
+                    exp_obs = (
+                        {"H0": "slope_within ~= 0", "H1": "slope_within != 0"}
+                        if wants_slope
+                        else {"H0": "r_within ~= 0", "H1": "r_within != 0"}
+                    )
+                    prim_metric = "within_unit_ols_slope" if wants_slope else "within_vs_between_unit_correlation"
+                    nc_threat = "pseudoreplicated_between_unit_confounding"
+                    val_design = f"{target_partition.capitalize()}-partition hierarchical decomposition + unit permutation"
+                default_rule = (
+                    "SUPPORTS if |slope| > 0 and p_perm <= 0.05"
+                    if wants_slope
+                    else "SUPPORTS if |stat| >= 0.25 and p_perm <= 0.05"
+                )
                 spec_dict = {
                     "test_id": tid_val,
                     "question_id": qid,
                     "hypothesis": str(q_obj.get("question") or q_obj.get("title") or f"Focal contrast for {qid}"),
-                    "competing_explanations": ["H0_between_unit_sorting", "H1_within_unit_mechanism"],
-                    "expected_observations": {"H0": "r_within ~= 0", "H1": "r_within != 0"},
-                    "primary_metric": "within_vs_between_unit_correlation",
+                    "competing_explanations": comp_expl,
+                    "expected_observations": exp_obs,
+                    "primary_metric": prim_metric,
                     "data_requirements": [args.table_name or f"{target_partition}_partition_tables"],
                     "negative_control": {
-                        "target_threat": "pseudoreplicated_between_unit_confounding",
+                        "target_threat": nc_threat,
                         "unit_of_permutation_or_comparison": q_unit,
                         "expected_bias_signature": "null_distribution_centered_near_zero",
                     },
-                    "validation_design": f"{target_partition.capitalize()}-partition hierarchical decomposition + unit permutation",
+                    "validation_design": val_design,
                     "resource_cost": "Pure-stdlib < 30s CPU",
                     "stop_condition": "Inconclusive or null contrast",
                     "parent_test_id": None,
                     "partition": target_partition,
                     "estimand_version": q_est_ver,
-                    "decision_rule": "SUPPORTS if |stat| >= 0.25 and p_perm <= 0.05",
+                    "decision_rule": default_rule,
                 }
             for opt_k, opt_v in (
                 ("table_name", args.table_name),
@@ -1481,12 +2332,18 @@ def cmd_explore(args: argparse.Namespace) -> int:
             state["current_phase"] = PhaseId.PHASE_6_PILOT.value
             state["project_status"] = ProjectStatus.PILOT_TESTING.value
 
+        # Bound timeout strictly by actual remaining wall/CPU allowance without exceeding remaining budget (E-P1-21)!
+        rem_timeout_s = max(
+            1,
+            int(min(float(limits.pilot_timeout_s), rem_allowance_s)),
+        )
         res = pilot_runner.run_pilot(
             state,
             spec_dict,
             script_source=run_code,
             allow_holdout_after_decision_f=is_confirmatory,
             baseline_raw_manifest=baseline_fp,
+            timeout_s=rem_timeout_s,
             independent_data_dir=args.independent_data_dir,
             error_source_check=args.error_source_check,
         )
@@ -1518,7 +2375,11 @@ def cmd_falsify(args: argparse.Namespace) -> int:
         scheduler = DAGScheduler(workspace_root=ws_root)
         governance = PIGovernance(ws_root, state_store=state_store, ledgers=ledgers)
         pilot_runner = PilotRunner(workspace, state_store, ledgers=ledgers)
-        mem = LongTermMemory(cfg.get("memory_dir"), data_dir=data_dir if data_dir.is_dir() else None)
+        mem = LongTermMemory(
+            cfg.get("memory_dir"),
+            data_dir=(data_dir if data_dir.is_dir() else None),
+            workspace_root=ws_root,
+        )
         controller = _try_instantiate_phase_controller(
             workspace=workspace,
             state_store=state_store,
@@ -1532,25 +2393,39 @@ def cmd_falsify(args: argparse.Namespace) -> int:
             config=cfg,
         )
 
-        ran_controller = False
-        if controller is not None and hasattr(controller, "run_phase_7"):
-            fn7 = getattr(controller, "run_phase_7")
-            sig = inspect.signature(fn7)
-            kw7: dict[str, Any] = {}
-            if "state" in sig.parameters:
-                kw7["state"] = state
-            if "config" in sig.parameters:
-                kw7["config"] = cfg
-            if "question_ids" in sig.parameters and args.question:
-                kw7["question_ids"] = [args.question]
-            elif "question_id" in sig.parameters and args.question:
-                kw7["question_id"] = args.question
-            fn7(**kw7)
-            state = state_store.load()
-            ran_controller = True
+        if controller is None or not hasattr(controller, "run_phase_7"):
+            raise OrchestrationError(
+                "PhaseController.run_phase_7 is unavailable; refusing to report unexecuted Phase 7 falsification (E-P1-20)."
+            )
+
+        fn7 = getattr(controller, "run_phase_7")
+        sig = inspect.signature(fn7)
+        kw7: dict[str, Any] = {}
+        if "state" in sig.parameters:
+            kw7["state"] = state
+        if "config" in sig.parameters:
+            kw7["config"] = cfg
+        if "question_ids" in sig.parameters and args.question:
+            kw7["question_ids"] = [args.question]
+        elif "question_id" in sig.parameters and args.question:
+            kw7["question_id"] = args.question
+        p7_res = fn7(**kw7)
+        state = state_store.load()
+        ran_controller = True
+
+        p7_exit_code: int | None = None
+        if isinstance(p7_res, int):
+            p7_exit_code = p7_res
+        elif hasattr(p7_res, "exit_code"):
+            p7_exit_code = int(getattr(p7_res, "exit_code"))
+        elif isinstance(p7_res, dict) and "exit_code" in p7_res:
+            p7_exit_code = int(p7_res["exit_code"])
+
+        derived_code = _status_to_exit_code(state, registry)
+        code = p7_exit_code if (p7_exit_code is not None and p7_exit_code != EXIT_OK) else derived_code
 
         handoff_out: dict[str, Any] | None = None
-        if args.prepare_review_handoff:
+        if args.prepare_review_handoff and code == EXIT_OK:
             # Default to False; require explicit --human-authorized for cross-skill handoff (R2-P1-9)
             effective_auth = bool(args.human_authorized and not args.no_human_authorized)
             handoff_out = packager.write_handoff_documents(
@@ -1562,7 +2437,6 @@ def cmd_falsify(args: argparse.Namespace) -> int:
 
         state_store.save(state)
 
-    code = _status_to_exit_code(state, registry)
     payload = {
         "project_id": state["project_id"],
         "phase7_controller_executed": ran_controller,
@@ -1627,10 +2501,44 @@ def cmd_select(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _resolve_memory_cli_context(args: argparse.Namespace) -> tuple[Path | None, Path | None, Path | None]:
+    """Resolve (memory_dir, data_dir, workspace_root) for 'memory' and 'portfolio' commands (E-P0-01)."""
+    ws_root: Path | None = Path(args.workspace).resolve() if getattr(args, "workspace", None) else None
+    mem_dir: Path | None = Path(args.memory_dir).resolve() if getattr(args, "memory_dir", None) else None
+    data_dir: Path | None = Path(args.data_dir).resolve() if getattr(args, "data_dir", None) else None
+
+    if ws_root is None and data_dir is not None:
+        cand_ws = resolve_default_workspace(data_dir)
+        if (cand_ws / "00_PROJECT" / "PROJECT_CONFIG.json").is_file():
+            ws_root = cand_ws
+    if ws_root is None:
+        cwd_p = Path.cwd().resolve()
+        for anc in (cwd_p, *cwd_p.parents):
+            if (anc / "00_PROJECT" / "PROJECT_CONFIG.json").is_file():
+                ws_root = anc
+                break
+            sib_ws = anc / "_RESEARCH_DISCOVERY"
+            if (sib_ws / "00_PROJECT" / "PROJECT_CONFIG.json").is_file():
+                ws_root = sib_ws
+                break
+
+    if ws_root is not None and (ws_root / "00_PROJECT" / "PROJECT_CONFIG.json").is_file():
+        try:
+            cfg = json.loads((ws_root / "00_PROJECT" / "PROJECT_CONFIG.json").read_text(encoding="utf-8"))
+            if isinstance(cfg, dict):
+                if data_dir is None and cfg.get("data_dir"):
+                    data_dir = Path(str(cfg["data_dir"])).resolve()
+                if mem_dir is None and cfg.get("memory_dir"):
+                    mem_dir = Path(str(cfg["memory_dir"])).resolve()
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    return mem_dir, data_dir, ws_root
+
+
 def cmd_portfolio(args: argparse.Namespace) -> int:
-    mem_dir = Path(args.memory_dir).resolve() if args.memory_dir else None
-    data_dir = Path(args.data_dir).resolve() if args.data_dir else None
-    mem = LongTermMemory(mem_dir, data_dir=data_dir)
+    mem_dir, data_dir, ws_root = _resolve_memory_cli_context(args)
+    mem = LongTermMemory(mem_dir, data_dir=data_dir, workspace_root=ws_root)
     if args.connect:
         if not mem.is_enabled():
             raise OrchestrationError(
@@ -1689,6 +2597,17 @@ def cmd_pause(args: argparse.Namespace) -> int:
             store = StateStore(ws_root)
             state = store.load()
             cur_st = str(state.get("project_status") or "")
+            if cur_st == ProjectStatus.BLOCKED.value:
+                _emit_output(
+                    {
+                        "mode": "REFUSED_WHILE_BLOCKED",
+                        "project_status": ProjectStatus.BLOCKED.value,
+                        "exit_code": EXIT_BLOCKED,
+                    },
+                    as_json=args.json,
+                    human_lines=["BLOCKED: cannot overwrite BLOCKED workspace status with PAUSED (E-P1-22)."],
+                )
+                return EXIT_BLOCKED
             if cur_st != ProjectStatus.PAUSED.value:
                 state.setdefault("execution_disclosure", {})["pre_pause_status"] = cur_st
             state["project_status"] = ProjectStatus.PAUSED.value
@@ -1725,37 +2644,136 @@ def _sync_completed_project_to_memory(
     ledgers: LedgerStore,
     cfg: dict[str, Any],
 ) -> None:
-    """Record completed project asset fingerprint (including row_count & resolved_concepts) into Memory (R2-P1-6, R2-P2-3)."""
+    """Record or update completed project asset fingerprint (including distinct look IDs & xlsx metadata) into Memory."""
     mem = LongTermMemory(
         cfg.get("memory_dir"),
         data_dir=(workspace.data_dir if workspace.data_dir.is_dir() else None),
+        workspace_root=workspace.workspace_root,
     )
     if not mem.is_enabled():
         return
+    expected_store_id = str(cfg.get("memory_store_id") or "").strip()
+    if expected_store_id:
+        actual_store_id = str((mem._load_index_raw(strict=False) or {}).get("store_id") or "").strip()
+        # Missing actual identity is rejected when an expected identity exists (E1-R2-P1-02 A)!
+        if actual_store_id != expected_store_id:
+            raise OrchestrationError(
+                f"Bound Long-Term Memory store_id changed ('{expected_store_id}' -> '{actual_store_id or 'MISSING'}') before handoff sync (E1-R2-P1-02)."
+            )
 
     pid = str(state.get("project_id") or "")
-    if pid and not mem.has_project_asset(pid):
+    if pid:
         hdr_vars, tot_rows, _ = (
             _scan_structure_headers_and_rows(workspace)
             if workspace.data_dir.is_dir()
             else ([], 0, [])
         )
-        unit_ids, span = (
-            _extract_design_unit_ids_and_span(workspace, str(cfg.get("unit_column") or "") or None)
+        unit_ids, span, detected_utype, periods_cnt = (
+            _extract_design_unit_meta(workspace, str(cfg.get("unit_column") or "") or None)
             if workspace.data_dir.is_dir()
-            else ([], "")
+            else ([], "", None, None)
         )
         ds_mem_prof = build_dataset_memory_profile(
             hdr_vars,
             row_count=tot_rows,
+            unit_ids=unit_ids,
+            independent_unit_type=detected_utype,
             n_independent_units=(len(unit_ids) if unit_ids else None),
+            temporal_periods=periods_cnt,
+            temporal_span=span,
+            explicit_unit_column=(str(cfg.get("unit_column") or "") or None),
         )
-        latest_dv = (state.get("data_versions") or [{}])[-1]
-        mem.append_record(
-            "research_assets",
+        all_dvs = [dv for dv in (state.get("data_versions") or []) if isinstance(dv, dict)]
+        latest_dv = all_dvs[-1] if all_dvs else {}
+        dv_files = latest_dv.get("files") if isinstance(latest_dv.get("files"), dict) else {}
+        tabular_shas = [
+            str(m["sha256"])
+            for rel_k, m in dv_files.items()
+            if isinstance(m, dict)
+            and m.get("sha256")
+            and Path(str(rel_k)).suffix.lower() in {".csv", ".tsv", ".xlsx"}
+        ]
+        dv_timeline: list[tuple[str, list[str]]] = []
+        all_historical_tabular_shas: list[str] = []
+        for dv_entry in all_dvs:
+            dv_fmap = dv_entry.get("files") if isinstance(dv_entry.get("files"), dict) else {}
+            dv_t_shas = [
+                str(m["sha256"])
+                for rel_k, m in dv_fmap.items()
+                if isinstance(m, dict)
+                and m.get("sha256")
+                and Path(str(rel_k)).suffix.lower() in {".csv", ".tsv", ".xlsx"}
+            ]
+            for h_hist in dv_t_shas:
+                if h_hist not in all_historical_tabular_shas:
+                    all_historical_tabular_shas.append(h_hist)
+            if dv_t_shas:
+                dv_timeline.append((str(dv_entry.get("recorded_utc") or ""), dv_t_shas))
+        for h_cur in tabular_shas:
+            if h_cur not in all_historical_tabular_shas:
+                all_historical_tabular_shas.append(h_cur)
+        inherited_tab_by_lid: dict[str, list[str]] = {}
+        scan_cache_p = workspace.workspace_root / "_internal" / "memory_startup_scan.json"
+        if scan_cache_p.is_file():
+            try:
+                sc_obj = json.loads(scan_cache_p.read_text(encoding="utf-8"))
+                for inh_ev in ((sc_obj.get("independence_check") or {}).get("inherited_look_events") or []):
+                    if isinstance(inh_ev, dict) and inh_ev.get("look_id") and inh_ev.get("tabular_hashes"):
+                        inherited_tab_by_lid[str(inh_ev["look_id"])] = [
+                            str(h) for h in inh_ev["tabular_hashes"] if str(h).strip()
+                        ]
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        visible_lks = [lk for lk in ledgers.get_effective_looks() if bool(lk.get("result_visible", True))]
+        visible_look_ids: list[str] = []
+        visible_look_events: list[dict[str, Any]] = []
+        # Preserve unresolved aggregate exposure separately across handoffs instead of discarding it (E-P0-05 C)!
+        unresolved_aggregate_looks = 0
+        for idx_lk, lk in enumerate(visible_lks, start=1):
+            tid_s = str(lk.get("task_id") or "")
+            if tid_s == "ORIG_LOOK:LEGACY_AGGREGATE_UNRESOLVED":
+                unresolved_aggregate_looks += 1
+                continue
+            if tid_s.startswith("ORIG_LOOK:") and tid_s[len("ORIG_LOOK:") :].strip():
+                lid = tid_s[len("ORIG_LOOK:") :].strip()
+            else:
+                rec_id = str(lk.get("record_id") or lk.get("look_id") or f"LOOK_{idx_lk:04d}").strip()
+                lid = f"{pid}:{rec_id}"
+            if lid not in visible_look_ids:
+                visible_look_ids.append(lid)
+                lk_tabs = [str(h) for h in (lk.get("tabular_hashes") or []) if str(h).strip()]
+                if not lk_tabs and lid in inherited_tab_by_lid:
+                    lk_tabs = list(inherited_tab_by_lid[lid])
+                if not lk_tabs and len(dv_timeline) > 1:
+                    lk_ts = str(lk.get("recorded_utc") or lk.get("timestamp_utc") or lk.get("created_utc") or "")
+                    if lk_ts:
+                        eligible_dvs = [shas for rec_ts, shas in dv_timeline if rec_ts and rec_ts <= lk_ts]
+                        if eligible_dvs:
+                            lk_tabs = list(eligible_dvs[-1])
+                if not lk_tabs and tabular_shas:
+                    lk_tabs = list(tabular_shas)
+                ev_payload: dict[str, Any] = {
+                    "look_id": lid,
+                    "partition": str(lk.get("partition") or "discovery"),
+                    "variables": list(lk.get("variables") or lk.get("key_variables") or ["*"]),
+                    "data_lineage_ids": list(lk.get("data_lineage_ids") or ["discovery"]),
+                    "kind": str(lk.get("kind") or "VISIBLE_LOOK"),
+                }
+                if lk_tabs:
+                    ev_payload["tabular_hashes"] = lk_tabs
+                visible_look_events.append(ev_payload)
+
+        for ev_h in visible_look_events:
+            for eh_v in (ev_h.get("tabular_hashes") or []):
+                if eh_v and eh_v not in all_historical_tabular_shas:
+                    all_historical_tabular_shas.append(str(eh_v))
+
+        mem.upsert_project_asset(
+            pid,
             {
                 "project_id": pid,
-                "independent_unit_type": str(cfg.get("unit_column") or "plot"),
+                "independent_unit_type": str(detected_utype or "unspecified"),
                 "n_units": len(unit_ids),
                 "row_count": tot_rows,
                 "unit_ids": unit_ids,
@@ -1764,10 +2782,15 @@ def _sync_completed_project_to_memory(
                 "manifest_sha256": latest_dv.get("manifest_sha256", ""),
                 "file_hashes": [
                     m.get("sha256")
-                    for m in (latest_dv.get("files") or {}).values()
+                    for m in dv_files.values()
                     if isinstance(m, dict) and m.get("sha256")
                 ],
-                "looks_taken": len([lk for lk in ledgers.read_all("looks") if bool(lk.get("result_visible", True))]),
+                "tabular_file_hashes": tabular_shas,
+                "historical_tabular_hashes": all_historical_tabular_shas,
+                "looks_taken": len(visible_look_ids) + unresolved_aggregate_looks,
+                "visible_look_ids": visible_look_ids,
+                "visible_look_events": visible_look_events,
+                "unresolved_aggregate_looks": unresolved_aggregate_looks,
                 "confidentiality": "PROJECT_ONLY",
             },
         )
@@ -1808,10 +2831,39 @@ def cmd_handoff(args: argparse.Namespace) -> int:
 
     with CoordinatorLock(ws_root):
         state = state_store.load()
+        if state.get("project_status") == ProjectStatus.BLOCKED.value:
+            raise RawDataModifiedError("Workspace is BLOCKED due to raw data modification or deletion.")
+
+        baseline_fp = _load_raw_baseline_manifest(ws_root, state)
+        if baseline_fp is None and state.get("data_versions"):
+            state["project_status"] = ProjectStatus.BLOCKED.value
+            state["next_actions"] = [
+                "Raw data integrity failure on handoff: authoritative raw_asset_manifest.json is missing or corrupted."
+            ]
+            state_store.save(state)
+            raise RawDataModifiedError(
+                "Authoritative raw-asset baseline manifest is missing or corrupted on handoff (E-P1-16)."
+            )
+        if baseline_fp is not None:
+            if not data_dir.is_dir():
+                state["project_status"] = ProjectStatus.BLOCKED.value
+                state["next_actions"] = [
+                    f"Raw data integrity failure on handoff: bound data_dir '{data_dir}' is missing or deleted."
+                ]
+                state_store.save(state)
+                raise RawDataModifiedError(f"Bound raw data directory '{data_dir}' is missing or deleted on handoff.")
+            raw_ok, raw_viols = workspace.verify_raw_assets_untouched(baseline_fp, force_rehash=True)
+            if not raw_ok:
+                state["project_status"] = ProjectStatus.BLOCKED.value
+                state["next_actions"] = [f"Raw data integrity failure on handoff: {raw_viols}"]
+                state_store.save(state)
+                raise RawDataModifiedError(f"Raw data modified or deleted before handoff: {raw_viols}")
+
         approved_dec_f = PIGovernance.check_authorization(
             ledgers,
             category=DecisionCategory.DECISION_F,
             required_grant="DESIGN_FREEZE",
+            project_id=str(state.get("project_id") or ""),
         )
         has_approved_dec_f = approved_dec_f is not None
 
@@ -1822,21 +2874,39 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         if has_approved_dec_f and state.get("candidate_questions"):
             design_info = packager.generate_research_design_suite(state, require_decision_f=True)
 
-        handoff_doc = packager.write_handoff_documents(
-            state,
-            hop=int(args.hop),
-            human_authorized=effective_human_auth,
-            new_information_since_last_hop=args.new_info,
-            previous_handoff=prev_handoff_obj,
-        )
-        zip_info: dict[str, Any] | None = None
-        if not args.skip_zip:
-            baseline_fp = _load_raw_baseline_manifest(ws_root, state)
-            zip_info = packager.build_handoff_zip(
+        # Snapshot 09_HANDOFF documents so a failed ZIP validation rolls back DISCOVERY_HANDOFF.json cleanly (R3-P1-3)
+        handoff_targets = [
+            ws_root / "09_HANDOFF" / "DISCOVERY_HANDOFF.json",
+            ws_root / "09_HANDOFF" / "PI_EXECUTIVE_SUMMARY.md",
+            ws_root / "09_HANDOFF" / "NEXT_ACTIONS.md",
+        ]
+        prior_handoff_snapshots: list[tuple[Path, bytes | None]] = [
+            (hp, hp.read_bytes() if hp.is_file() else None) for hp in handoff_targets
+        ]
+        try:
+            handoff_doc = packager.write_handoff_documents(
                 state,
-                baseline_raw_manifest=(baseline_fp if data_dir.is_dir() else None),
-                extra_private_terms=extra_terms,
+                hop=int(args.hop),
+                human_authorized=effective_human_auth,
+                new_information_since_last_hop=args.new_info,
+                previous_handoff=prev_handoff_obj,
+                commit_to_disk=True,
             )
+            zip_info: dict[str, Any] | None = None
+            if not args.skip_zip:
+                zip_info = packager.build_handoff_zip(
+                    state,
+                    baseline_raw_manifest=(baseline_fp if data_dir.is_dir() else None),
+                    extra_private_terms=extra_terms,
+                )
+        except Exception:
+            for hp, prev_bytes in prior_handoff_snapshots:
+                if prev_bytes is None:
+                    hp.unlink(missing_ok=True)
+                else:
+                    atomic_write_bytes(hp, prev_bytes)
+            raise
+
         if has_approved_dec_f:
             state["current_phase"] = PhaseId.PHASE_9_HANDOFF.value
             state["project_status"] = ProjectStatus.COMPLETED.value
@@ -1861,6 +2931,19 @@ def cmd_handoff(args: argparse.Namespace) -> int:
 
 
 def cmd_submit(args: argparse.Namespace) -> int:
+    raw_tid = str(args.task_id or "").strip()
+    if (
+        not raw_tid
+        or ".." in raw_tid
+        or "/" in raw_tid
+        or "\\" in raw_tid
+        or ":" in raw_tid
+        or not _SAFE_TASK_ID_RE.fullmatch(raw_tid)
+    ):
+        raise ValueError(
+            f"Invalid host-bridge task_id '{args.task_id}': must be a single canonical identifier without path separators (E1-R4-P0-02)."
+        )
+
     ws_root, _, cfg = _resolve_workspace_and_config(args.workspace, args.data_dir)
     if args.file:
         text = Path(args.file).read_text(encoding="utf-8")
@@ -1872,24 +2955,174 @@ def cmd_submit(args: argparse.Namespace) -> int:
     if not text.strip():
         raise ValueError("Submitted host response cannot be empty.")
 
-    reg = AdapterRegistry(cfg, workspace_root=ws_root)
-    saved_path = reg.submit_host_response(
-        task_id=args.task_id,
-        output_text=text,
-        reported_model=args.model,
-        context_kind=args.context_kind,
-    )
+    with CoordinatorLock(ws_root):
+        reg = AdapterRegistry(cfg, workspace_root=ws_root)
+        # Validate task_id path containment, pending packet existence, metadata & mandatory revision binding under CoordinatorLock (E-P1-15, E1-R4-P0-02)!
+        # Validate bridge directories stay strictly inside ws_root BEFORE mkdir or writing (E1-R4-P0-02)!
+        ws_root_res = ws_root.resolve()
+        hb_root_raw = ws_root / "_internal" / "host_bridge"
+        pkt_dir_raw = hb_root_raw / "packets"
+        resp_dir_raw = hb_root_raw / "responses"
+        hb_root_res = hb_root_raw.resolve()
+        pkt_dir = pkt_dir_raw.resolve()
+        resp_dir = resp_dir_raw.resolve()
+        for label_d, d_res in (("host_bridge", hb_root_res), ("packets", pkt_dir), ("responses", resp_dir)):
+            if ws_root_res not in d_res.parents:
+                raise ValueError(
+                    f"Host-bridge '{label_d}' directory escapes workspace containment (symlink/junction rejected, E1-R4-P0-02)."
+                )
+        meta_path = (pkt_dir / f"{raw_tid}.meta.json").resolve()
+        pkt_md_path = (pkt_dir / f"{raw_tid}.md").resolve()
+        resp_dir.mkdir(parents=True, exist_ok=True)
+        saved_path = (resp_dir / f"{raw_tid}.json").resolve()
+        if (
+            meta_path.parent != pkt_dir
+            or pkt_md_path.parent != pkt_dir
+            or saved_path.parent != resp_dir
+            or ws_root_res not in saved_path.parents
+        ):
+            raise ValueError(
+                f"Host-bridge path containment violation for task_id '{raw_tid}' (E1-R4-P0-02)."
+            )
+
+        if not meta_path.is_file():
+            raise ValueError(f"No pending host-bridge packet metadata found for task_id '{raw_tid}' (E-P1-15).")
+        if not pkt_md_path.is_file():
+            raise ValueError(f"No pending host-bridge packet Markdown found for task_id '{raw_tid}' (E-P1-15).")
+        try:
+            meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc_m:
+            raise ValueError(f"Pending host-bridge metadata for '{raw_tid}' is unreadable: {exc_m}") from exc_m
+        if not isinstance(meta_obj, dict):
+            raise ValueError(f"Pending host-bridge metadata for '{raw_tid}' must be a JSON object.")
+        if str(meta_obj.get("task_id") or "").strip() != raw_tid:
+            raise ValueError(
+                f"Pending host-bridge metadata task_id ('{meta_obj.get('task_id')}') mismatches requested '{raw_tid}' (E1-R4-P0-02)."
+            )
+
+        pending_tids = {
+            str(p.get("task_id") or "").strip()
+            for p in reg.list_pending_host_packets()
+            if isinstance(p, dict)
+        }
+        if raw_tid not in pending_tids:
+            raise ValueError(
+                f"Task '{raw_tid}' is not an authorized pending host-bridge task (E1-R4-P0-02)."
+            )
+
+        meta_sha = str(meta_obj.get("packet_sha256") or "").strip()
+        if not meta_sha or not re.fullmatch(r"[0-9a-fA-F]{64}", meta_sha):
+            raise ValueError(
+                f"Pending host-bridge metadata for '{raw_tid}' lacks a valid 64-hex packet_sha256 (E-P1-15)."
+            )
+        meta_rep = str(meta_obj.get("replication_id") or "").strip() or None
+
+        raw_pkt_bytes = pkt_md_path.read_bytes()
+        disk_pkt_bytes_sha = sha256_bytes(raw_pkt_bytes)
+        disk_pkt_text_sha = sha256_text(pkt_md_path.read_text(encoding="utf-8"))
+        if meta_sha not in {disk_pkt_bytes_sha, disk_pkt_text_sha}:
+            raise ValueError(
+                f"Pending packet '{pkt_md_path.name}' SHA-256 ({disk_pkt_text_sha}) mismatches metadata ({meta_sha}) (E-P1-15)."
+            )
+
+        arg_sha = str(getattr(args, "packet_sha256", None) or "").strip() or None
+        arg_rep = str(getattr(args, "replication_id", None) or "").strip() or None
+        if not arg_sha:
+            raise ValueError(
+                f"submit requires explicit --packet-sha256 ({meta_sha}) to bind response to the exact pending packet revision (E-P1-15)."
+            )
+        if arg_sha != meta_sha:
+            raise ValueError(
+                f"Submitted packet_sha256 ({arg_sha}) mismatches pending packet ({meta_sha}) (E-P1-15)."
+            )
+        if meta_rep and not arg_rep:
+            raise ValueError(
+                f"Pending host packet for task '{raw_tid}' carries replication_id '{meta_rep}'; "
+                "explicit --replication-id is required (E-P1-15)."
+            )
+        if arg_rep and arg_rep != (meta_rep or ""):
+            raise ValueError(
+                f"Submitted replication_id ({arg_rep}) mismatches pending packet ({meta_rep}) (E-P1-15)."
+            )
+
+        bound_sha = meta_sha
+        bound_rep = meta_rep
+
+        # Preserve context_kind (e.g. SHARED -> LOW isolation) independently of exposure_status & memory provenance (E-P1-13, E1-R4-P1-01)!
+        raw_ctx_kind = str(args.context_kind or "FRESH_SUBAGENT_DECLARED").strip() or "FRESH_SUBAGENT_DECLARED"
+        is_mem_exposed = bool(getattr(args, "memory_exposed", False))
+        explicit_exp_arg = str(getattr(args, "exposure", None) or "").strip().upper() or None
+
+        has_startup_matches = False
+        st_path = ws_root / "00_PROJECT" / "RESEARCH_STATE.json"
+        if st_path.is_file():
+            try:
+                st_live = json.loads(st_path.read_text(encoding="utf-8"))
+                has_startup_matches = bool(((st_live.get("memory_sync") or {}).get("startup_pi_matches")))
+            except (OSError, json.JSONDecodeError):
+                has_startup_matches = False
+
+        if is_mem_exposed:
+            exposure_declared = True
+            declared_exposure = ExposureStatus.EXPOSED.value if explicit_exp_arg == "EXPOSED" else ExposureStatus.PARTIAL.value
+            eff_exposure_status = declared_exposure
+        elif explicit_exp_arg in {"COLD", "PARTIAL", "EXPOSED"}:
+            exposure_declared = True
+            declared_exposure = explicit_exp_arg
+            eff_exposure_status = (
+                ExposureStatus.PARTIAL.value
+                if (explicit_exp_arg == "COLD" and has_startup_matches)
+                else explicit_exp_arg
+            )
+        else:
+            exposure_declared = False
+            declared_exposure = "UNDECLARED"
+            # Undeclared host exposure defaults conservatively to PARTIAL (or EXPOSED for SHARED) without fabricating memory exposure (E-P1-13, E1-R4-P1-01)!
+            eff_exposure_status = (
+                ExposureStatus.EXPOSED.value
+                if raw_ctx_kind == "SHARED"
+                else ExposureStatus.PARTIAL.value
+            )
+
+        if is_mem_exposed and st_path.is_file() and not has_startup_matches:
+            st_store_sub = StateStore(ws_root, ledgers=LedgerStore(ws_root))
+            st_sub = st_store_sub.load()
+            ms_sub = st_sub.setdefault("memory_sync", {})
+            cur_ms = list(ms_sub.get("startup_pi_matches") or [])
+            if "HOST_DECLARED_MEMORY_EXPOSURE" not in cur_ms:
+                cur_ms.append("HOST_DECLARED_MEMORY_EXPOSURE")
+                ms_sub["startup_pi_matches"] = cur_ms
+                st_store_sub.save(st_sub)
+
+        verified_fam = verify_gemini_model_family(args.model)
+        response_payload = {
+            "task_id": raw_tid,
+            "output_text": text,
+            "reported_model": args.model,
+            "verified_family": verified_fam,
+            "context_kind": raw_ctx_kind,
+            "exposure_status": eff_exposure_status,
+            "exposure": eff_exposure_status,
+            "exposure_declared": exposure_declared,
+            "declared_exposure": declared_exposure,
+            "memory_exposed_pre_freeze": bool(is_mem_exposed),
+            "packet_sha256": bound_sha,
+            "replication_id": bound_rep,
+            "submitted_utc": utc_now_iso(),
+        }
+        atomic_write_json(saved_path, response_payload)
+        rem_pending = len(reg.list_pending_host_packets())
     payload = {
-        "task_id": args.task_id,
+        "task_id": raw_tid,
         "reported_model": args.model,
         "saved_relpath": saved_path.relative_to(ws_root).as_posix(),
-        "remaining_pending_host_packets": len(reg.list_pending_host_packets()),
+        "remaining_pending_host_packets": rem_pending,
     }
     _emit_output(
         payload,
         as_json=args.json,
         human_lines=[
-            f"Submitted host response for task '{args.task_id}' (model={args.model}). Run 'resume' to continue."
+            f"Submitted host response for task '{raw_tid}' (model={args.model}). Run 'resume' to continue."
         ],
     )
     return EXIT_OK
@@ -1941,12 +3174,29 @@ def cmd_decide(args: argparse.Namespace) -> int:
 
 
 def cmd_memory(args: argparse.Namespace) -> int:
-    mem_dir = Path(args.memory_dir).resolve() if args.memory_dir else None
-    data_dir = Path(args.data_dir).resolve() if args.data_dir else None
-    mem = LongTermMemory(mem_dir, data_dir=data_dir)
+    mem_dir, data_dir, ws_root = _resolve_memory_cli_context(args)
+    mem = LongTermMemory(mem_dir, data_dir=data_dir, workspace_root=ws_root)
 
     action = args.memory_action
+    # E1-R5-P1-01: Verify workspace-bound memory_store_id before administrative mutation when inheriting workspace config!
+    if action in {"disable", "purge"} and not getattr(args, "memory_dir", None) and ws_root is not None:
+        cfg_file_m = ws_root / "00_PROJECT" / "PROJECT_CONFIG.json"
+        if cfg_file_m.is_file():
+            try:
+                cfg_m = json.loads(cfg_file_m.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                cfg_m = {}
+            exp_sid = str(cfg_m.get("memory_store_id") or "").strip() if isinstance(cfg_m, dict) else ""
+            if exp_sid:
+                live_idx = mem._load_index_raw(strict=False)
+                live_sid = str((live_idx or {}).get("store_id") or "").strip()
+                if live_sid != exp_sid:
+                    raise OrchestrationError(
+                        f"Refusing workspace-bound 'memory {action}': bound memory_store_id ('{exp_sid}') "
+                        f"mismatches live store ('{live_sid or 'MISSING'}'); pass explicit --memory-dir if intentional (E1-R5-P1-01)."
+                    )
     if action == "enable":
+        # LongTermMemory.enable() validates full ancestry up to home/temp/filesystem root before any mkdir or lock (D45, E-P0-01)!
         idx = mem.enable()
         _emit_output(
             {"action": "enable", "enabled": True, "index": idx},
@@ -2022,7 +3272,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--fresh-version", action="store_true", help="Start a fresh version instead of resuming unfinished state")
     p_start.add_argument("--rebaseline-raw", action="store_true", help="Explicitly re-baseline raw data manifest after intentional PI data update")
     p_start.add_argument("--config-json", default=None, help="Optional JSON string or file path with extra provider settings")
-    p_start.add_argument("--advance-to-phase", type=int, default=8, help="Maximum phase index (0..8) to run automatically")
+    p_start.add_argument(
+        "--advance-to-phase",
+        type=int,
+        default=8,
+        choices=range(0, 9),
+        help="Maximum phase index (0..8) to run automatically",
+    )
     p_start.set_defaults(func=cmd_start)
 
     # 2. status
@@ -2036,7 +3292,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_resume.add_argument("--checkpoint", default=None, help="Optional checkpoint_id (never rolls back append-only ledgers)")
     p_resume.add_argument("--coordinator", default=None, help="Optional new coordinator identifier on handoff")
     p_resume.add_argument("--rebaseline-raw", action="store_true", help="Explicitly re-baseline raw data manifest after intentional PI data update")
-    p_resume.add_argument("--advance-to-phase", type=int, default=8, help="Maximum phase index (0..8) to advance through")
+    p_resume.add_argument(
+        "--config-json",
+        default=None,
+        help="Optional JSON string or file path with extra runtime provider settings (cannot change data/memory binding or consent)",
+    )
+    p_resume.add_argument(
+        "--advance-to-phase",
+        type=int,
+        default=8,
+        choices=range(0, 9),
+        help="Maximum phase index (0..8) to advance through",
+    )
     p_resume.set_defaults(func=cmd_resume)
 
     # 4. disagreements
@@ -2090,6 +3357,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_port = sub.add_parser("portfolio", help="Compare projects or record Entry F 3-way cross-project links")
     p_port.add_argument("--memory-dir", default=None, help="External Long-Term Research Memory folder")
     p_port.add_argument("--data-dir", default=None, help="Optional raw data directory for isolation check")
+    p_port.add_argument("--workspace", default=None, help="Optional _RESEARCH_DISCOVERY workspace path")
     p_port.add_argument("--connect", default=None, help="Comma-separated pair PROJ_A,PROJ_B to link")
     p_port.add_argument("--link-type", default="Shared Ecological Mechanism", choices=list(PORTFOLIO_LINK_TYPES_3))
     p_port.add_argument("--shared-currency", default=None, help="Shared physical currency or identification seam")
@@ -2134,6 +3402,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_sub.add_argument("--text", default=None, help="Inline response string")
     p_sub.add_argument("--model", required=True, help="Canonical reported model ID (e.g., gemini-3.1-pro)")
     p_sub.add_argument("--context-kind", default="FRESH_SUBAGENT_DECLARED")
+    p_sub.add_argument("--packet-sha256", default=None, help="Optional expected SHA-256 digest of pending packet")
+    p_sub.add_argument("--replication-id", default=None, help="Optional expected replication_id of pending packet")
+    p_sub.add_argument(
+        "--memory-exposed",
+        action="store_true",
+        help="Disclose that the host responder had pre-freeze Long-Term Memory context visible",
+    )
+    p_sub.add_argument(
+        "--exposure",
+        default=None,
+        choices=["COLD", "PARTIAL", "EXPOSED"],
+        help="Explicitly declare host responder exposure status (omitted remains UNDECLARED)",
+    )
     p_sub.set_defaults(func=cmd_submit)
 
     # 13. decide (support)
@@ -2152,6 +3433,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mem.add_argument("memory_action", choices=["inspect", "enable", "disable", "purge"])
     p_mem.add_argument("--memory-dir", default=None, help="External Long-Term Research Memory directory")
     p_mem.add_argument("--data-dir", default=None, help="Optional raw data directory for isolation check")
+    p_mem.add_argument("--workspace", default=None, help="Optional _RESEARCH_DISCOVERY workspace path")
     p_mem.add_argument("--id", default=None, help="Record ID (MEM-xxxx) for purge")
     p_mem.add_argument("--project-id", default=None, help="Optional project_id context for PROJECT_ONLY visibility")
     p_mem.add_argument("--json", action="store_true", help="Emit structured UTF-8 JSON")

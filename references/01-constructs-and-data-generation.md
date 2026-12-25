@@ -85,7 +85,7 @@ Ask how each row came to exist, and how a row might have failed to exist.
 ### Count the information honestly
 
 - Write the number of rows, independent units, distinct driver levels and independent error sources as four separate numbers.
-- The smallest relevant number limits the claim. For a driver that varies only among sites, more rows per site improve each site mean but do not add driver levels.
+- Match each count to what it governs: independent units govern replication of a contrast (100 plots independently randomized across 2 treatments supply 100 units for the binary effect, whereas 2 support levels still cannot identify nonlinear curve shape); more subsamples per site refine site means without adding site-level replication or driver levels.
 - Two products are not independent replication if they share a sensor, forcing dataset, training set or calibration curve.
 - State which missing cases could reverse the conclusion, then ask whether any record of them exists.
 

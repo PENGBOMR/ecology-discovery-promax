@@ -32,7 +32,10 @@ def validate_loopback_url(url: str) -> str:
     """Validate that url uses plain HTTP on 127.0.0.1 with no credentials."""
     if not isinstance(url, str) or not url.strip():
         raise ValueError("URL must be a non-empty string.")
-    parsed = urllib.parse.urlsplit(url.strip())
+    cleaned = url.strip()
+    if any(ch in cleaned for ch in ("\r", "\n", "\t", " ")):
+        raise ValueError("Whitespace or control characters in loopback URL are forbidden.")
+    parsed = urllib.parse.urlsplit(cleaned)
     if parsed.scheme != "http":
         raise ValueError(
             f"Loopback transport requires scheme 'http'; rejected scheme {parsed.scheme!r} in {url!r}."
@@ -49,7 +52,18 @@ def validate_loopback_url(url: str) -> str:
         raise ValueError(f"Invalid port in loopback URL {url!r}.") from exc
     if port is not None and not (1 <= port <= 65535):
         raise ValueError(f"Out-of-range port {port} in loopback URL {url!r}.")
-    return url.strip()
+    return cleaned
+
+
+def validate_agora_health_url(url: str) -> str:
+    """Enforce exact D16 AGORA loopback health endpoint http://127.0.0.1:8766/health (B-P2-01)."""
+    clean_url = validate_loopback_url(url)
+    parsed = urllib.parse.urlsplit(clean_url)
+    if parsed.port != 8766 or parsed.path != "/health" or parsed.query or parsed.fragment:
+        raise ValueError(
+            f"AGORA health probe strictly locked to 'http://127.0.0.1:8766/health'; rejected {url!r}."
+        )
+    return clean_url
 
 
 def _build_loopback_opener() -> urllib.request.OpenerDirector:
@@ -76,12 +90,13 @@ def check_agora_health(
     url: str = "http://127.0.0.1:8766/health",
     timeout_s: float = 1.5,
 ) -> bool:
-    """Probe local AGORA health endpoint on 127.0.0.1.
+    """Probe local AGORA health endpoint on 127.0.0.1:8766/health (D16, B-P2-01).
 
-    Raises ValueError immediately if url targets any host other than 127.0.0.1.
+    Raises ValueError immediately if url targets any host, port, or path other than
+    http://127.0.0.1:8766/health.
     Returns False on local connection refusal, redirect rejection, malformed HTTP reply, or timeout.
     """
-    clean_url = validate_loopback_url(url)
+    clean_url = validate_agora_health_url(url)
     try:
         status, _ = loopback_get(clean_url, timeout_s=timeout_s)
         return status == 200

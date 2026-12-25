@@ -52,7 +52,11 @@ Nearby sites share climate, soils, history and observers. Ask whether the driver
 | Will more of the same data help? | No | Possibly, though a wider range is often more useful than more rows |
 | Remedy | A new type of observation, a manipulation or a defensible external constraint | More informative conditions, better precision or a simpler estimand |
 
-**Diagnostics**: algebra on the observation equations; perfect or near-perfect alignment among drivers; flat likelihood profiles; recovery of known values from simulated data; comparison of prior and posterior.
+**Diagnostics (score statistical rank, practical precision, and causal identification separately)**:
+
+- **Statistical rank (structural)**: exact algebraic aliasing, $|r|=1$ proportionality across all accessible units, or singular observation equations ($\det = 0$) imply `Currently Unidentifiable` (`NOT_IDENTIFIABLE`) at any sample size.
+- **Practical precision**: severe near-collinearity (e.g., $r = 0.97$, where $\det = 1 - r^2 > 0$ with large variance inflation), narrow driver support, or curve saturation limits precision (`PRACTICALLY_LIMITED` / `Needs Supplemental Data` when orthogonal variation or experimental manipulation can be added) without implying exact rank deficiency.
+- **Causal identification**: unmeasured shared confounders (e.g., single-source discharge driving multiple solutes and unmeasured stressors) block causal attribution even when statistical rank is full; evaluate via DGP simulation, likelihood profiles, and prior–posterior comparison.
 
 **Priors do not create evidence.** With weak data and an informative prior, the posterior mainly restates the prior. That may be a legitimate synthesis if the prior is sourced and the dependence is shown. It must not be presented as something these data revealed. Along a structurally unidentified direction, the prior still governs the answer even with unlimited data.
 
@@ -101,7 +105,7 @@ Safety, permits, ethics and irreversible impacts still apply when steps are skip
 | Positive control | A case where the effect should appear, showing the method can detect it |
 | Negative control | An outcome or exposure that shares likely biases but should not respond to the mechanism |
 | Sensitivity analysis | Alternatives that keep the estimand fixed while varying defensible assumptions such as error model, filter or detection rate |
-| Informative null | An interval that excludes the smallest relevant effect, with a design whose minimum detectable effect is below it |
+| Informative null | Prespecified equivalence region set to the smallest ecologically relevant effect $\Delta$, planned MDE (recording MDE, power, and $\alpha$ separately from realized results), AND realized directional/two-sided uncertainty bounds: for **two-sided practical equivalence**, the entire realized interval (or formal TOST) must lie inside $[-\Delta, +\Delta]$; to **exclude increases $\ge +\Delta$**, the realized upper confidence bound must lie below $+\Delta$; to **exclude decreases $\le -\Delta$**, the realized lower confidence bound must exceed $-\Delta$. A passing positive control proves assay sensitivity but never replaces the equivalence test |
 
 A change in population, scale, response or contrast is a new analysis of a new estimand, not a sensitivity check. Calculate the minimum detectable effect from design and variance information, not from the observed effect. A non-significant result with a wide interval is unresolved, not evidence of absence.
 
@@ -111,7 +115,7 @@ A change in population, scale, response or contrast is a new analysis of a new e
 |---|---|---|
 | Matches `H1`; excludes `H0` and other rivals | `H1` survives a risky test | Test generality with another error source |
 | Matches a rival | Preferred idea loses | Revise or retire it |
-| Precisely near zero | Effect too small to matter here | Stop, or state a new boundary prediction |
+| Practical equivalence met (entire interval inside $[-\Delta, +\Delta]$, upper bound $< +\Delta$ for non-increase, or lower bound $> -\Delta$ for non-decrease) | Effect in the excluded region ($\ge +\Delta$, $\le -\Delta$, or outside $[-\Delta, +\Delta]$) ruled out here | Stop, or state a new boundary prediction |
 | Imprecise | Test did not decide | Improve the design or stop; do not lean on direction |
 | A control or auxiliary check fails | Test is invalid | Repair before interpreting |
 | Predicted by no rival | Hypothesis set is incomplete | Return to anomaly triage; tag new ideas `POST-DATA` |

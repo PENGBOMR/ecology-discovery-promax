@@ -77,29 +77,34 @@ _OUTCOME_SENTENCE_RE = re.compile(
     r"confirms?\s+our|supports?\s+our\s+hypothesis|demonstrates?\s+that|proves?\s+that|"
     r"we\s+conclude|we\s+found\s+that|results?\s+show(?:ed)?|our\s+findings?\s+indicate|"
     r"main\s+finding|key\s+finding|target\s+journal|impact\s+factor|"
-    r"outperformed|higher\s+than\s+control|lower\s+than\s+control|"
+    r"outperformed|exceeded\s+control|exceeded\s+controls|"
+    r"higher\s+than\s+controls?|lower\s+than\s+controls?|"
+    r"lower\s+in\s+warmed|higher\s+in\s+warmed|no\s+effect\s+on|"
     r"drives\s+the\s+observed|explains\s+\d+(?:\.\d+)?%\s+of\s+the\s+variance|"
     r"had\s+\d+(?:\.\d+)?%\s+(?:less|more|higher|lower|greater|smaller)"
     r")\b"
+    r"|\bmeasured\b[^.!?\n]{0,45}\b\d+(?:\.\d+)?\s*(?:grams?|g|kg|mg|ug|mol|mmol|umol|ppm|ppb|l|ml)\b"
     r"|\b\d+(?:\.\d+)?%\s*(?:less|more|higher|lower|greater|smaller|increase|decrease|reduction|decline|gain|loss)\b"
-    r"|\b(?:less|more|higher|lower|greater|smaller)\s+[A-Za-z0-9_\-\s]{1,35}\bthan\s+(?:control|ambient|unwarmed|untreated|reference|baseline)\b"
+    r"|\b(?:less|more|higher|lower|greater|smaller)\s+[A-Za-z0-9_\-\s]{1,35}\bthan\s+(?:in\s+)?(?:controls?|ambient|unwarmed|untreated|reference|baseline)\b"
     r"|显著(?:增加|降低|减少|升高|下降|高于|低于|相关|促进|抑制)|正相关|负相关|证实了?|证明了?|结果表明|研究发现|高于对照|低于对照"
+    r"|(?:生物量|呼吸|丰富度|多样性|碳汇|有机碳|通量|产量|死亡率|生长率|生产力)[^。！？!\?\n]{0,25}(?:较低|较高|更低|更高|无影响|没有影响)"
     r")",
     re.IGNORECASE,
 )
 
 _DIRECTIONAL_CHANGE_RE = re.compile(
     r"(?:"
-    r"\b(richness|biomass|yield|flux|respiration|gpp|nee|soc|carbon|nitrogen|mortality|growth|abundance|diversity|productivity|uptake|loss|leaching|emission)"
+    r"\b(richness|biomass|yield|flux|respiration|gpp|nee|soc|carbon|nitrogen|mortality|growth|abundance|diversity|productivity|uptake|loss|leaching|emission|survival)"
     r"\b[^.!?\n]{0,60}\b"
-    r"(fell|rose|declined|dropped|peaked|collapsed|doubled|halved|increased|decreased|reduced|suppressed|enhanced|shifted|elevated|lowered|"
+    r"(fell|rose|declined|dropped|peaked|collapsed|doubled|halved|increased|decreased|reduced|suppressed|enhanced|shifted|elevated|lowered|exceeded|"
     r"higher\s+than|lower\s+than|less\s+than|more\s+than)\b"
     r"|\b(reduced|reduces|increased|increases|decreased|decreases|declined|declines|suppressed|suppresses|"
     r"enhanced|enhances|accelerated|accelerates|inhibited|inhibits|attenuated|attenuates|stimulated|stimulates|"
     r"amplified|amplifies|lowered|lowers|elevated|elevates|depleted|depletes|drove|drives|caused|causes|"
-    r"doubled|halved)\b[^.!?\n]{0,60}\b"
-    r"(richness|biomass|yield|flux|respiration|gpp|nee|soc|carbon|nitrogen|mortality|growth|abundance|diversity|productivity|uptake|loss|leaching|emission)\b"
-    r"|(?:生物量|呼吸|丰富度|多样性|碳汇|有机碳|通量|产量|死亡率|生长率|生产力|淋溶|排放)[^。！？!\?\n]{0,40}(?:增加|降低|减少|下降|升高|提高|抑制|促进|翻倍|减半|高于|低于)"
+    r"doubled|halved|exceeded|exceeds)\b[^.!?\n]{0,60}\b"
+    r"(richness|biomass|yield|flux|respiration|gpp|nee|soc|carbon|nitrogen|mortality|growth|abundance|diversity|productivity|uptake|loss|leaching|emission|survival|controls?)\b"
+    r"|\b(?:survived|grew|increased|decreased|exceeded|outperformed|doubled|halved|tripled)\b[^.!?\n]{0,50}\b(?:twice|thrice|\d+(?:\.\d+)?[\s\-]*(?:fold|times)|as\s+often\s+as|more\s+often\s+than|treated|untreated|controls?)\b"
+    r"|(?:生物量|呼吸|丰富度|多样性|碳汇|有机碳|通量|产量|死亡率|生长率|生产力|淋溶|排放)[^。！？!\?\n]{0,40}(?:增加|降低|减少|下降|升高|提高|抑制|促进|翻倍|减半|高于|低于|较低|较高)"
     r"|(?:降低了?|减少了?|增加了?|升高了?|提高了?|抑制了?|促进了?|削弱了?|加剧了?|驱动了?|导致了?)[^。！？!\?\n]{0,40}(?:样地|区组|处理|土壤|植物|群落|生物量|呼吸|丰富度|多样性|碳汇|有机碳|通量|产量|死亡率|生长率|生产力|淋溶|排放)"
     r")",
     re.IGNORECASE,
@@ -109,7 +114,7 @@ _TABULAR_ROW_LINE_RE = re.compile(
     r"(?:"
     r"^[^\n]*\t[^\n]*\t[^\n]*$"
     r"|^(?:[^,\n]+,){2,}[^,\n]*\b-?\d+(?:\.\d+)?\b[^,\n]*$"
-    r"|^(?:[^;\n]+;){2,}[^;\n]*\b-?\d+(?:\.\d+)?\b[^;\n]*$"
+    r"|^(?:[^;\n]+;){2,}[^;\n]*\b-?\d+(?:\.\d+)?\b[^,\n]*$"
     r"|^(?:[^|\n]+\|){2,}[^|\n]*\b-?\d+(?:\.\d+)?\b[^|\n]*$"
     r"|^\s*[A-Za-z]{1,6}[_-]?\d{1,4}\s+\S+\s+-?\d+(?:\.\d+)?(?:\s+\S+)*\s*$"
     r"|^\s*[\{\[\]\}]\s*,?\s*$"
@@ -118,23 +123,9 @@ _TABULAR_ROW_LINE_RE = re.compile(
 )
 
 _UNIT_ID_MENTION_RE = re.compile(
-    r"\b(?:PLT|PLOT|SITE|BLK|BLOCK|WSH|STN)[_-]?\d{1,4}\b|\b[PSBW]\d{2,4}\b"
-)
-
-_DESIGN_ALLOW_RE = re.compile(
-    r"(?:"
-    r"\b("
-    r"plot|plots|block|blocks|site|sites|watershed|watersheds|transect|transects|"
-    r"chamber|chambers|core|cores|replicate|replicates|replication|nested|factorial|"
-    r"split-plot|paired|randomized|treatment|treatments|control|controls|"
-    r"sampled|sampling|measured|measurement|interval|frequency|depth|radius|area|"
-    r"quadrat|collar|sensor|instrument|logger|calibrated|calibration|protocol|"
-    r"missing|sentinel|censoring|detection\s+limit|lod|lod_flag|unit|units|"
-    r"grid|cell|pixel|resolution|grain|extent|hierarchy|stratum|strata|inclusion|exclusion"
-    r")\b"
-    r"|样地|样方|区组|流域|站点|重复|随机区组|裂区|配对|采样|测定|深度|土钻|气室|通量塔|缺失值|检出限"
-    r")",
-    re.IGNORECASE,
+    r"(?i:\b(?:PLT|PLOT|SITE|BLK|BLOCK|WSH|STN|TRANSECT|WATERSHED|STATION)[_\-\s]+[A-Za-z]{0,3}\d{1,4}\b"
+    r"|\b(?:PLT|PLOT|SITE|BLK|BLOCK|WSH|STN)\d{1,4}\b"
+    r"|\b[PSBW]\d{1,4}\b)"
 )
 
 _UNIT_TERMS = (
@@ -195,7 +186,8 @@ _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+\x40[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _QUERY_COORD_RE = re.compile(
     r"(?:"
     r"\b-?\d{1,3}\.\d{3,}\b"
-    r"|\b\d{1,3}\s*°\s*[NSEW]\b"
+    r"|-?\d{1,2}\.\d{1,2}\s*[,;]\s*-?\d{1,3}\.\d{1,2}\b"
+    r"|\b\d{1,3}(?:\.\d+)?\s*°\s*[NSEW]\b"
     r"|\b(?:lat|latitude|lon|longitude|utm)\s*[:=]?\s*-?\d+(?:\.\d+)?\b"
     r"|东经|北纬"
     r")",
@@ -210,6 +202,7 @@ _QUERY_FINDING_CLAUSE_RE = re.compile(
     r"\b("
     r"declines?\s+despite|increases?\s+despite|decreases?\s+despite|"
     r"fell\s+in\s+all|rose\s+in\s+all|significantly\s+increased|significantly\s+decreased|"
+    r"exceeded\s+controls?|lower\s+than\s+controls?|higher\s+than\s+controls?|no\s+effect\s+on|"
     r"our\s+dataset|our\s+unpublished|our\s+results|confirms?\s+that|"
     r"p\s*[<=>]\s*0?\.\d+|r2\s*=\s*0?\.\d+"
     r")\b"
@@ -275,7 +268,8 @@ def is_tabular_text_or_json(path: Path) -> tuple[bool, str]:
         return False, ""
 
     try:
-        raw_bytes = target.read_bytes()[:65536]
+        with target.open("rb") as fh:
+            raw_bytes = fh.read(65536)
     except OSError:
         return False, ""
 
@@ -291,8 +285,14 @@ def is_tabular_text_or_json(path: Path) -> tuple[bool, str]:
 
     if ext == ".json":
         try:
+            if target.stat().st_size > 8 * 1024 * 1024:
+                return True, "oversized_json_quarantined"
             parsed = json.loads(target.read_text(encoding="utf-8", errors="replace"))
-        except json.JSONDecodeError:
+        except (RecursionError, ValueError) as exc:
+            if isinstance(exc, json.JSONDecodeError):
+                return False, ""
+            return True, "malformed_or_deep_json_quarantined"
+        except OSError:
             return False, ""
         if _json_contains_tabular_records(parsed):
             return True, "tabular_json"
@@ -341,6 +341,9 @@ def _read_docx_text(path: Path) -> str:
     with zipfile.ZipFile(path, "r") as zf:
         if "word/document.xml" not in zf.namelist():
             return ""
+        info = zf.getinfo("word/document.xml")
+        if info.file_size > 8 * 1024 * 1024:
+            return ""
         xml_bytes = zf.read("word/document.xml")
     root = ET.fromstring(xml_bytes)
     for elem in root.iter():
@@ -371,14 +374,16 @@ def _extract_pdf_strings_from_bytes(buf: bytes) -> list[str]:
 
 
 def _read_pdf_text(path: Path) -> str:
-    raw_bytes = path.read_bytes()
+    with path.open("rb") as fh:
+        raw_bytes = fh.read(8 * 1024 * 1024)
     chunks: list[str] = []
     for stream_match in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", raw_bytes, re.DOTALL):
         payload = stream_match.group(1)
         decompressed: bytes | None = None
         for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
             try:
-                decompressed = zlib.decompress(payload, wbits)
+                d_obj = zlib.decompressobj(wbits)
+                decompressed = d_obj.decompress(payload, 8 * 1024 * 1024)
                 break
             except zlib.error:
                 continue
@@ -408,7 +413,7 @@ def _read_protocol_raw_text(path: Path) -> tuple[str, str]:
 
 
 def extract_design_only_facts(path: Path) -> dict[str, Any]:
-    """Extract allow-listed study design facts from README/protocol files while quarantining conclusions."""
+    """Extract typed study design attributes (units, counts, products) while keeping design_statements empty (B4, B-P0-09)."""
     target = Path(path)
     display_name, name_exposure = sanitize_asset_display_name(target.name)
     if not target.exists() or not target.is_file():
@@ -462,7 +467,7 @@ def extract_design_only_facts(path: Path) -> dict[str, Any]:
     detected_units: set[str] = set()
     detected_counts: list[str] = []
     instruments_and_products: set[str] = set()
-    design_statements: list[str] = []
+    design_statements: list[str] = []  # Intentionally kept empty per B4 & B-P0-09 so zero free-text conclusions leak!
     quarantined_count = 0
     quarantined_reasons: set[str] = set()
 
@@ -512,16 +517,6 @@ def extract_design_only_facts(path: Path) -> dict[str, Any]:
             if phrase_cn not in detected_counts:
                 detected_counts.append(phrase_cn)
 
-        if (
-            doc_format != "json"
-            and _DESIGN_ALLOW_RE.search(clean_sent)
-            and not unexplained_decimals
-            and not _UNIT_ID_MENTION_RE.search(clean_sent)
-        ):
-            leaks = scan_text_for_privacy_leaks(clean_sent)
-            if not leaks and len(design_statements) < 30:
-                design_statements.append(clean_sent[:260])
-
     exposure_status = "PARTIAL" if (name_exposure == "PARTIAL" or quarantined_count > 0) else "COLD"
     return {
         "file_name": display_name,
@@ -563,7 +558,7 @@ def screen_query(
     private_numbers: set[str] | None = None,
     rare_tuples: list[set[str]] | None = None,
 ) -> tuple[bool, str]:
-    """Screen a candidate literature search query against privacy and result-leak rules."""
+    """Screen a candidate literature search query against privacy and result-leak rules (D31, B-P0-10)."""
     if not isinstance(query, str) or not query.strip():
         return False, "empty_query"
     cleaned = query.strip()
@@ -580,7 +575,14 @@ def screen_query(
     if _QUERY_COORD_RE.search(cleaned):
         return False, "coordinate_or_high_precision_decimal_in_query"
 
-    if _QUERY_FINDING_CLAUSE_RE.search(cleaned) or _DIRECTIONAL_CHANGE_RE.search(cleaned):
+    if _UNIT_ID_MENTION_RE.search(cleaned):
+        return False, "unit_or_site_identifier_in_query"
+
+    if (
+        _QUERY_FINDING_CLAUSE_RE.search(cleaned)
+        or _DIRECTIONAL_CHANGE_RE.search(cleaned)
+        or _OUTCOME_SENTENCE_RE.search(cleaned)
+    ):
         return False, "empirical_finding_clause_in_query"
 
     q_lower = cleaned.lower()
@@ -595,12 +597,62 @@ def screen_query(
         elif t_low in q_lower:
             return False, f"forbidden_token:{tok}"
 
-    query_num_tokens = set(re.findall(r"-?\d+(?:\.\d+)?", cleaned))
+    query_num_tokens = set(
+        re.findall(
+            r"(?<![A-Za-z0-9_])(?:[+\-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?)",
+            cleaned,
+        )
+    )
+
+    _num_pat = re.compile(r"^\s*([+\-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+\-]?\d+))?\s*$")
+
+    def _canon_num_key(tok_s: str) -> tuple[str | None, bool]:
+        """Exact bounded scientific/leading-decimal canonicalizer without Decimal.normalize() overflow (B-P0-10, R4-B2-P0-02)."""
+        m_n = _num_pat.match(tok_s)
+        if not m_n:
+            return None, False
+        sign_s, int_p, frac_a, frac_b, exp_s = m_n.groups()
+        int_digits = int_p or ""
+        frac_digits = (frac_a if int_p is not None else frac_b) or ""
+        if len(int_digits) + len(frac_digits) > 128:
+            return None, True
+        exp_val = 0
+        if exp_s:
+            exp_digits = exp_s.lstrip("+-")
+            if len(exp_digits) > 5:
+                return None, True
+            exp_val = int(exp_s)
+            if abs(exp_val) > 10000:
+                return None, True
+        sig_raw = (int_digits + frac_digits).lstrip("0")
+        if not sig_raw:
+            return "0", False
+        scale = exp_val - len(frac_digits)
+        sig_clean = sig_raw.rstrip("0")
+        adj_exp = scale + (len(sig_raw) - len(sig_clean))
+        if abs(adj_exp) > 10000:
+            return None, True
+        norm_sign = "-" if sign_s == "-" else "+"
+        return f"{norm_sign}{sig_clean}e{adj_exp}", False
+
+    query_canon_nums: set[str] = set()
+    for qt in query_num_tokens:
+        ck, overflow_q = _canon_num_key(qt)
+        if overflow_q:
+            return False, "unbounded_numeric_literal_in_query"
+        if ck is not None:
+            query_canon_nums.add(ck)
+
     for num in private_numbers or set():
         n_str = str(num).strip()
         if not n_str:
             continue
-        if n_str in query_num_tokens or (len(n_str) >= 4 and n_str in cleaned):
+        n_canon, overflow_p = _canon_num_key(n_str)
+        if (
+            n_str in query_num_tokens
+            or (not overflow_p and n_canon is not None and n_canon in query_canon_nums)
+            or (len(n_str) >= 4 and n_str in cleaned)
+        ):
             return False, f"private_dataset_number:{n_str}"
 
     for tup in rare_tuples or []:
@@ -611,11 +663,16 @@ def screen_query(
     return True, "OK"
 
 
-def _is_bare_string_stmt(stmt: ast.stmt) -> bool:
-    return isinstance(stmt, ast.Expr) and (
-        (isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str))
-        or isinstance(stmt.value, ast.JoinedStr)
-    )
+def _is_pure_docstring_or_constant_string_stmt(stmt: ast.stmt) -> bool:
+    """Return True ONLY for pure side-effect-free string statements (never f-strings evaluating expressions; B-P1-17)."""
+    if not isinstance(stmt, ast.Expr):
+        return False
+    val = stmt.value
+    if isinstance(val, ast.Constant) and isinstance(val.value, str):
+        return True
+    if isinstance(val, ast.JoinedStr):
+        return not any(isinstance(part, ast.FormattedValue) for part in val.values)
+    return False
 
 
 def _strip_comments_fallback_partial_tokens(text: str) -> str:
@@ -651,12 +708,12 @@ def _strip_comments_fallback_partial_tokens(text: str) -> str:
     for raw_ln in rebuilt.splitlines():
         if raw_ln.lstrip().startswith("#"):
             continue
-        out_lines.append(raw_ln.rstrip())
-    return "\n".join(ln for ln in out_lines if ln.strip()) + "\n"
+        out_lines.append(raw_ln)
+    return "\n".join(out_lines) + "\n"
 
 
 def strip_code_comments_and_docstrings(py_source: str) -> str:
-    """Strip all Python comments and bare docstring/f-string statements accurately across UTF-8."""
+    """Strip Python comments and pure constant docstring statements while preserving side-effecting expressions & multiline strings (D38, B-P1-17)."""
     if not py_source:
         return ""
     text = py_source.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
@@ -691,7 +748,7 @@ def strip_code_comments_and_docstrings(py_source: str) -> str:
             stmts = getattr(node, attr_name, None)
             if not isinstance(stmts, list) or not stmts:
                 continue
-            bare = [s for s in stmts if _is_bare_string_stmt(s)]
+            bare = [s for s in stmts if _is_pure_docstring_or_constant_string_stmt(s)]
             needs_pass = len(bare) == len(stmts) and not isinstance(node, ast.Module)
             for idx, stmt in enumerate(bare):
                 start = ast_byte_to_char_offset(stmt.lineno, stmt.col_offset)
@@ -735,23 +792,13 @@ def strip_code_comments_and_docstrings(py_source: str) -> str:
             for attr_name in ("body", "orelse", "finalbody"):
                 stmts = getattr(node, attr_name, None)
                 if isinstance(stmts, list) and stmts:
-                    kept = [s for s in stmts if not _is_bare_string_stmt(s)]
+                    kept = [s for s in stmts if not _is_pure_docstring_or_constant_string_stmt(s)]
                     if not kept and not isinstance(node, ast.Module):
                         kept = [ast.Pass()]
                     setattr(node, attr_name, kept)
         cleaned = ast.unparse(ast.fix_missing_locations(tree)) + "\n"
 
-    compact: list[str] = []
-    blank_run = 0
-    for ln in (line.rstrip() for line in cleaned.splitlines()):
-        if not ln.strip():
-            blank_run += 1
-            if blank_run <= 1:
-                compact.append("")
-        else:
-            blank_run = 0
-            compact.append(ln)
-    return "\n".join(compact).strip() + "\n"
+    return cleaned if cleaned.endswith("\n") else (cleaned + "\n")
 
 
 def scan_text_for_privacy_leaks(text: str, extra_terms: list[str] | None = None) -> list[str]:

@@ -16,6 +16,7 @@ import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,7 +30,7 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 import profile_tabular_data as ptd  # noqa: E402
 
 EXPECTED_LINE_BUDGETS = {
-    "SKILL.md": 200,
+    "SKILL.md": 195,
     "references/01-constructs-and-data-generation.md": 140,
     "references/02-literature-and-novelty.md": 130,
     "references/03-anomaly-triage.md": 130,
@@ -43,7 +44,7 @@ EXPECTED_LINE_BUDGETS = {
     "references/11-synthesis-and-global-change.md": 100,
     "references/12-transfer-and-portfolio.md": 100,
     "references/13-reframing-triage-and-decisions.md": 150,
-    "references/14-autonomous-orchestration.md": 160,
+    "references/14-autonomous-orchestration.md": 155,
     "references/cases.md": 160,
 }
 
@@ -347,6 +348,46 @@ class TestStructureAndContracts(unittest.TestCase):
         for banned_key in ("score", "total_score", "acceptance_probability", "target_journal"):
             self.assertNotIn(banned_key, handoff)
 
+    def test_layer1_standalone_deletion_independence_links_and_profiler(self) -> None:
+        """A-P2-01: Copy ONLY Layer 1 files (excluding Layer 2 orchestrator) and verify links + standalone profiler."""
+        link_re = re.compile(r"\[[^\]]+\]\((?!https?://|mailto:|#)([^)]+)\)")
+        with tempfile.TemporaryDirectory(prefix="eco_layer1_only_") as tmp:
+            l1_root = Path(tmp)
+            shutil.copy2(REPO_ROOT / "SKILL.md", l1_root / "SKILL.md")
+            shutil.copytree(REPO_ROOT / "references", l1_root / "references")
+            shutil.copytree(REPO_ROOT / "templates", l1_root / "templates")
+            (l1_root / "scripts").mkdir()
+            shutil.copy2(REPO_ROOT / "scripts" / "profile_tabular_data.py", l1_root / "scripts" / "profile_tabular_data.py")
+
+            self.assertFalse((l1_root / "scripts" / "orchestrate_discovery.py").exists())
+            self.assertFalse((l1_root / "scripts" / "discovery_orchestrator").exists())
+
+            for md in [l1_root / "SKILL.md"] + sorted((l1_root / "references").glob("*.md")):
+                text = md.read_text(encoding="utf-8")
+                for raw_target in link_re.findall(text):
+                    clean = raw_target.split("#", 1)[0].strip()
+                    if not clean:
+                        continue
+                    resolved = (md.parent / clean).resolve()
+                    self.assertTrue(
+                        resolved.exists(),
+                        f"Layer-1-only broken link '{raw_target}' in {md.relative_to(l1_root)}",
+                    )
+
+            sample_csv = l1_root / "sample.csv"
+            sample_csv.write_text("plot_id,biomass_g\nP1,10.2\nP2,14.8\nP3,12.5\n", encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-B", str(l1_root / "scripts" / "profile_tabular_data.py"), str(sample_csv)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            parsed = json.loads(proc.stdout)
+            self.assertEqual(parsed["status"], "complete")
+            self.assertEqual(parsed["row_count"], 3)
+
 
 class TestTabularProfiler(unittest.TestCase):
     def test_seeded_csv_shortest_soil_closure_sorted_blocks_and_integer_nondup(self) -> None:
@@ -579,6 +620,392 @@ class TestTabularProfiler(unittest.TestCase):
             self.assertTrue(any("gpp" in e and "par" in e and "lue" in e for e in exprs), exprs)
             self.assertTrue(any("load_pulse" in e and "q_pulse" in e and "c_pulse" in e for e in exprs), exprs)
 
+    def test_pass_a_structure_only_formula_redaction_sparse_cap_and_overflow_guards(self) -> None:
+        """Verifies Codex Pass A P0/P1 profiler fixes (A-P0-01..04, A-P1-02, A-P1-03, A-P1-06, A-P1-08)."""
+        with tempfile.TemporaryDirectory(prefix="eco_pass_a_prof_") as tmp:
+            tmp_p = Path(tmp)
+
+            # 1. A-P0-01 & A-P1-03: --structure-only suppresses outcome stats/top_values/exact_duplicate_rows
+            # even on columns named with site/group/treatment tokens, and prevents duplicate-header collisions!
+            p_struct = tmp_p / "pre_split.csv"
+            p_struct.write_text(
+                "plot_id,treatment_yield,group_biomass,outcome_class,biomass,biomass,biomass__2\n"
+                "P01,912.45,411.22,SECRET_CAT_ALPHA,10.0,20.0,30.0\n"
+                "P01,912.45,411.22,SECRET_CAT_ALPHA,10.0,20.0,30.0\n"
+                "P02,845.10,389.15,SECRET_CAT_BETA,11.0,21.0,31.0\n"
+                "P03,777.80,301.05,SECRET_CAT_GAMMA,12.0,22.0,32.0\n",
+                encoding="utf-8",
+            )
+            s_prof = ptd.profile_table(p_struct, structure_only=True)
+            s_dump = json.dumps(s_prof, allow_nan=False)
+            self.assertNotIn("SECRET_CAT_ALPHA", s_dump)
+            self.assertNotIn("912.45", s_dump)
+            self.assertNotIn("411.22", s_dump)
+            self.assertEqual(s_prof.get("candidate_structures", []), [])
+            self.assertIsNone(s_prof.get("exact_duplicate_rows"))
+            col_names = [c["name"] for c in s_prof["columns"]]
+            self.assertEqual(len(col_names), 7)
+            self.assertEqual(len(set(col_names)), 7, f"Duplicate header collision in {col_names}")
+            for col_meta in s_prof["columns"]:
+                self.assertNotIn("numeric_summary", col_meta)
+                self.assertNotIn("top_values", col_meta)
+
+            # 2. A-P0-02 & A-P0-03: XLSX formula literal privacy in --structure-only / --redact + sparse far-right XFD guard
+            wb_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>'
+            )
+            rels_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+                'Target="worksheets/sheet1.xml"/></Relationships>'
+            )
+            sh_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                "<sheetData>"
+                '<row r="1">'
+                '<c r="A1" t="inlineStr"><is><t>plot_id</t></is></c>'
+                '<c r="B1" t="inlineStr"><is><t>secret_col</t></is></c>'
+                '<c r="C1" t="inlineStr"><is><t>calc_col</t></is></c>'
+                "</row>"
+                '<row r="2">'
+                '<c r="A2" t="inlineStr"><is><t>P01</t></is></c>'
+                '<c r="B2"><v>73.9182</v></c>'
+                '<c r="C2"><f>IF(A2="SECRET_FORMULA_LITERAL_8841",B2*1.3791,0)</f><v>101.94</v></c>'
+                '<c r="XFD2"><v>9.9</v></c>'
+                "</row>"
+                "</sheetData></worksheet>"
+            )
+            xlsx_p = tmp_p / "formula_sparse.xlsx"
+            with zipfile.ZipFile(xlsx_p, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("xl/workbook.xml", wb_xml)
+                zf.writestr("xl/_rels/workbook.xml.rels", rels_xml)
+                zf.writestr("xl/worksheets/sheet1.xml", sh_xml)
+
+            x_struct = ptd.profile_table(xlsx_p, structure_only=True)
+            self.assertEqual(x_struct.get("status"), "complete")
+            x_struct_json = json.dumps(x_struct, allow_nan=False)
+            self.assertNotIn("SECRET_FORMULA_LITERAL_8841", x_struct_json)
+            self.assertNotIn("73.9182", x_struct_json)
+            self.assertNotIn("1.3791", x_struct_json)
+            self.assertLess(x_struct.get("column_count", 0), 1024)
+
+            x_red = ptd.profile_table(xlsx_p, redact_cols={"secret_col"})
+            self.assertEqual(x_red.get("status"), "complete")
+            x_red_json = json.dumps(x_red, allow_nan=False)
+            self.assertNotIn("SECRET_FORMULA_LITERAL_8841", x_red_json)
+            self.assertNotIn("73.9182", x_red_json)
+
+            # 3. A-P0-04 & A-P1-08: '0e309' decimal-step and '1e308' two-value median never raise OverflowError or emit Infinity JSON
+            p_extreme = tmp_p / "extreme_floats.csv"
+            p_extreme.write_text(
+                "plot_id,underflow_exp,huge_val\nP01,0e309,1e308\nP02,1.25,1e308\n",
+                encoding="utf-8",
+            )
+            ext_prof = ptd.profile_table(p_extreme)
+            ext_json = json.dumps(ext_prof, allow_nan=False)
+            self.assertIn('"complete"', ext_json)
+            ext_cols = {c["name"]: c for c in ext_prof["columns"]}
+            self.assertAlmostEqual(float(ext_cols["huge_val"]["numeric_summary"]["median"]), 1e308, delta=1e295)
+            self.assertEqual(int(ext_cols["huge_val"].get("unsupported_numeric_count", 0)), 0)
+
+            # 4. A-P1-06 & A-R2-P1-02: Matched 100-row product fixtures (20 nonzero C=2*A*B rows + 80 zero-operand rows):
+            # - Compatible zero rows (A=0, B=5, C=0) pass full-row evaluation with match_rate == 1.0 (100 complete, 20 fitting, 80 zero).
+            # - Contradictory zero rows (A=0, B=5, C=100) reach full-row evaluation and REJECT the product identity!
+            def _write_product_fixture(csv_path: Path, *, zero_c_value: float) -> dict[str, Any]:
+                rows_p = [["unit_id", "factor_a", "factor_b", "prod_c"]]
+                for i in range(1, 21):
+                    a_v = float(i) + 0.25
+                    b_v = float((i % 7) + 2) + 0.5
+                    c_v = 2.0 * a_v * b_v
+                    rows_p.append([f"U{i:03d}", f"{a_v:.6f}", f"{b_v:.6f}", f"{c_v:.6f}"])
+                for i in range(21, 101):
+                    rows_p.append([f"U{i:03d}", "0.000000", "5.000000", f"{zero_c_value:.6f}"])
+                buf_p = io.StringIO()
+                csv.writer(buf_p).writerows(rows_p)
+                csv_path.write_text(buf_p.getvalue(), encoding="utf-8")
+                return ptd.profile_table(csv_path)
+
+            compat_prof = _write_product_fixture(tmp_p / "compatible_zero_product.csv", zero_c_value=0.0)
+            contra_prof = _write_product_fixture(tmp_p / "contradicted_zero_product.csv", zero_c_value=100.0)
+            for prof_chk in (compat_prof, contra_prof):
+                self.assertEqual(prof_chk.get("status"), "complete")
+                scanned_names = set(prof_chk.get("relation_scan", {}).get("columns_scanned", []))
+                self.assertTrue({"factor_a", "factor_b", "prod_c"}.issubset(scanned_names), scanned_names)
+
+            compat_products = [
+                c for c in compat_prof["candidate_structures"]
+                if c["kind"] == "scaled_product_or_ratio_hint"
+                and "prod_c ~=" in c.get("expression", "")
+                and "factor_a" in c.get("expression", "")
+                and "factor_b" in c.get("expression", "")
+            ]
+            self.assertEqual(len(compat_products), 1, f"Expected compatible zero-operand product identity: {compat_prof['candidate_structures']}")
+            cp0 = compat_products[0]
+            self.assertEqual(int(cp0["complete_rows"]), 100)
+            self.assertEqual(int(cp0["fitting_rows"]), 20)
+            self.assertEqual(int(cp0["zero_compatible_rows"]), 80)
+            self.assertEqual(int(cp0["zero_contradiction_rows"]), 0)
+            self.assertAlmostEqual(float(cp0["match_rate"]), 1.0, places=6)
+
+            false_products = [
+                c for c in contra_prof["candidate_structures"]
+                if c["kind"] == "scaled_product_or_ratio_hint"
+                and all(tok in c.get("expression", "") for tok in ("prod_c", "factor_a", "factor_b"))
+            ]
+            self.assertEqual(false_products, [], f"Contradicted zero-operand product identity falsely accepted: {false_products}")
+
+            # 5. Codex R3 Pass A counterexamples (A-R3-P0-01, A-P0-01, A-P0-03, A-P1-02, A-P1-04, A-R3-P1-01):
+            # (a) A-R3-P0-01: Leading blank line + header_row=2 + structure_only=True MUST select physical line 2
+            # and never leak data row 1 ('RESERVED_DEAD', '912.45'), while blank header_row=1 fails closed!
+            p_lead_blank = tmp_p / "leading_blank_header2.csv"
+            p_lead_blank.write_text(
+                "\nplot_id,mortality_class,biomass\nP04,RESERVED_DEAD,912.45\nP05,alive,700.00\n",
+                encoding="utf-8",
+            )
+            lb_ok = ptd.profile_table(p_lead_blank, header_row=2, structure_only=True, design_columns=["plot_id"])
+            self.assertEqual(lb_ok["status"], "complete")
+            self.assertEqual([c["name"] for c in lb_ok["columns"]], ["plot_id", "mortality_class", "biomass"])
+            lb_json = json.dumps(lb_ok, allow_nan=False)
+            self.assertNotIn("RESERVED_DEAD", lb_json)
+            self.assertNotIn("912.45", lb_json)
+            lb_bad_h1 = ptd.profile_table(p_lead_blank, header_row=1, structure_only=True)
+            self.assertEqual(lb_bad_h1["status"], "error")
+
+            # (b) A-P0-01: Case-colliding 'Class' (design) vs 'class' (reserved mortality outcome) paired invariance!
+            p_case_dead = tmp_p / "case_collision_dead.csv"
+            p_case_alive = tmp_p / "case_collision_alive.csv"
+            p_case_dead.write_text("plot_id,Class,class\nP01,A,alive\nP02,A,alive\nP03,B,alive\nP04,B,dead\n", encoding="utf-8")
+            p_case_alive.write_text("plot_id,Class,class\nP01,A,alive\nP02,A,alive\nP03,B,alive\nP04,B,alive\n", encoding="utf-8")
+            pr_dead = ptd.profile_table(p_case_dead, structure_only=True, design_columns=["Class"])
+            pr_alive = ptd.profile_table(p_case_alive, structure_only=True, design_columns=["Class"])
+            self.assertEqual(pr_dead["status"], "complete")
+            self.assertEqual(pr_dead["approved_structural_columns"], ["Class"])
+            # Structural profile (aside from file_name) must be identical when ONLY unapproved lowercase 'class' changes!
+            pr_dead_cmp = {k: v for k, v in pr_dead.items() if k != "file_name"}
+            pr_alive_cmp = {k: v for k, v in pr_alive.items() if k != "file_name"}
+            self.assertEqual(pr_dead_cmp, pr_alive_cmp)
+
+            # Ambiguous casefold request 'CLASS' against 'Class' and 'class' MUST fail closed across all 4 column flags!
+            self.assertEqual(ptd.profile_table(p_case_dead, structure_only=True, design_columns=["CLASS"])["status"], "error")
+            self.assertEqual(ptd.profile_table(p_case_dead, group_col="CLASS")["status"], "error")
+            self.assertEqual(ptd.profile_table(p_case_dead, redact_cols={"CLASS"})["status"], "error")
+            self.assertEqual(ptd.profile_table(p_case_dead, focus_columns=["CLASS"])["status"], "error")
+
+            # (c) A-P0-03: Configurable max_output_bytes budget rejects oversized serialized output cleanly!
+            pr_budget = ptd.profile_table(p_case_dead, max_output_bytes=200)
+            self.assertEqual(pr_budget["status"], "error")
+
+            # (d) A-P1-02: Mixed numeric/censored column with active -9999 sentinels excludes sentinels from usable group replication!
+            p_mix_sent = tmp_p / "mixed_sentinel_group.csv"
+            p_mix_sent.write_text(
+                "site_id,rainfall\nA,600\nA,-9999\nB,800\nB,-9999\nC,<0.05\nC,<0.05\n",
+                encoding="utf-8",
+            )
+            pr_mix = ptd.profile_table(p_mix_sent, group_col="site_id")
+            self.assertEqual(pr_mix["status"], "complete")
+            rain_col = next(c for c in pr_mix["columns"] if c["name"] == "rainfall")
+            self.assertAlmostEqual(
+                float(rain_col["group_diagnostics"]["sentinel_adjusted_max_group_missing_rate"]), 0.5, places=6
+            )
+            self.assertEqual(int(rain_col["group_diagnostics"]["group_count"]), 3)
+            self.assertEqual(int(rain_col["group_diagnostics"]["eligible_replicated_group_count"]), 1)
+
+            # (e) A-P1-04: Exact binary64 integers 2^52 + i vs 2^52 + i + 1 MUST NOT be removed as duplicate_numeric_column!
+            p_big_int = tmp_p / "exact_2pow52_integers.csv"
+            base52 = 1 << 52
+            p_big_int.write_text(
+                "\n".join(["unit_id,int_a,int_b"] + [f"U{i:02d},{base52 + i},{base52 + i + 1}" for i in range(1, 22)]) + "\n",
+                encoding="utf-8",
+            )
+            pr_big = ptd.profile_table(p_big_int)
+            self.assertEqual(pr_big["status"], "complete")
+            self.assertTrue({"int_a", "int_b"}.issubset(set(pr_big["relation_scan"]["columns_scanned"])))
+            self.assertFalse(any(c["kind"] == "duplicate_numeric_column" for c in pr_big["candidate_structures"]))
+
+            # (f) A-R3-P1-01: Fullwidth ('１e-324', '２e-324') and Arabic-Indic ('١e-400') decimal underflows must flag unsupported!
+            p_uni_uf = tmp_p / "unicode_underflow.csv"
+            p_uni_uf.write_text("measurement\n\uff11e-324\n\uff12e-324\n\u0661e-400\n1.5\n", encoding="utf-8")
+            pr_uni = ptd.profile_table(p_uni_uf)
+            self.assertEqual(pr_uni["status"], "complete")
+            m_col = pr_uni["columns"][0]
+            self.assertEqual(int(m_col.get("unsupported_numeric_count", 0)), 3)
+
+            # (g) Codex R4 Pass A counterexamples (A-P0-01 blank-header collision, A-R4-P0-01 redacted group_col, A-R4-P1-02 2^53+2 vs .0):
+            p_blank_dead = tmp_p / "blank_hdr_dead.csv"
+            p_blank_alive = tmp_p / "blank_hdr_alive.csv"
+            p_blank_dead.write_text(",unnamed_col_1,plot_id\nalive,A,P01\nalive,A,P02\nalive,B,P03\ndead,B,P04\n", encoding="utf-8")
+            p_blank_alive.write_text(",unnamed_col_1,plot_id\nalive,A,P01\nalive,A,P02\nalive,B,P03\nalive,B,P04\n", encoding="utf-8")
+            pb_dead = ptd.profile_table(p_blank_dead, structure_only=True, design_columns=["unnamed_col_1"])
+            pb_alive = ptd.profile_table(p_blank_alive, structure_only=True, design_columns=["unnamed_col_1"])
+            self.assertEqual(pb_dead["status"], "complete")
+            self.assertEqual(
+                {k: v for k, v in pb_dead.items() if k != "file_name"},
+                {k: v for k, v in pb_alive.items() if k != "file_name"},
+            )
+
+            p_rg_two = tmp_p / "red_grp_two.csv"
+            p_rg_one = tmp_p / "red_grp_one.csv"
+            p_rg_two.write_text("sensitive_group,measurement\nA,10\nA,11\nB,12\nB,13\n", encoding="utf-8")
+            p_rg_one.write_text("sensitive_group,measurement\nA,10\nA,11\nA,12\nA,13\n", encoding="utf-8")
+            prg_two = ptd.profile_table(p_rg_two, structure_only=True, group_col="sensitive_group", redact_cols={"sensitive_group"})
+            prg_one = ptd.profile_table(p_rg_one, structure_only=True, group_col="sensitive_group", redact_cols={"sensitive_group"})
+            self.assertEqual(
+                {k: v for k, v in prg_two.items() if k != "file_name"},
+                {k: v for k, v in prg_one.items() if k != "file_name"},
+            )
+
+            p_eq_int_dec = tmp_p / "eq_int_decimal_2pow53.csv"
+            p_eq_int_dec.write_text(
+                "site_id,measurement\nA,9007199254740994\nA,9007199254740994.0\nB,9007199254740994\nB,9007199254740994.0\n",
+                encoding="utf-8",
+            )
+            pr_eq_id = ptd.profile_table(p_eq_int_dec, group_col="site_id")
+            self.assertEqual(pr_eq_id["status"], "complete")
+            eq_m_col = next(c for c in pr_eq_id["columns"] if c["name"] == "measurement")
+            self.assertEqual(int(eq_m_col["effective_distinct_levels"]), 1)
+            self.assertTrue(eq_m_col["is_constant"])
+            self.assertTrue(eq_m_col["group_diagnostics"]["invariant_within_groups"])
+
+            # (h) A-P0-03 streaming CSV dense-cell cap + pre-approved relation expression budget:
+            p_many_rows = tmp_p / "many_rows_dense.csv"
+            p_many_rows.write_text("x\n" + "".join("1\n" for _ in range(120)), encoding="utf-8")
+            self.assertEqual(ptd.profile_table(p_many_rows, max_dense_cells=50)["status"], "error")
+
+            hdrs_12 = [f"H{j:02d}_" + ("A" * 3996) for j in range(1, 13)]
+            buf_rb = io.StringIO()
+            w_rb = csv.writer(buf_rb)
+            w_rb.writerow(hdrs_12)
+            for i in range(1, 22):
+                w_rb.writerow([f"{2.0 + 1e-8 * i + 1e-9 * j:.12f}" for j in range(1, 13)])
+            p_rel_boom = tmp_p / "rel_boom.csv"
+            p_rel_boom.write_text(buf_rb.getvalue(), encoding="utf-8")
+            r_rel_err = ptd.profile_table(p_rel_boom, max_output_bytes=120_000)
+            self.assertEqual(r_rel_err["status"], "error")
+
+            # (i) A-R4-P0-02 cached XLSX formula header redaction + omitted row 1 XLSX header_row=2:
+            def _make_one_sheet_xlsx(sheet_xml_str: str) -> bytes:
+                b_io = io.BytesIO()
+                with zipfile.ZipFile(b_io, "w", compression=zipfile.ZIP_DEFLATED) as zf_m:
+                    zf_m.writestr("xl/workbook.xml", wb_xml)
+                    zf_m.writestr("xl/_rels/workbook.xml.rels", rels_xml)
+                    zf_m.writestr("xl/worksheets/sheet1.xml", sheet_xml_str)
+                return b_io.getvalue()
+
+            def _hdr_formula_xlsx(b3_val: str) -> bytes:
+                return _make_one_sheet_xlsx(
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                    '<row r="1"><c r="A1" t="inlineStr"><is><t>plot_id</t></is></c>'
+                    f'<c r="B1" t="str"><f>"mortality_"&amp;B3</f><v>mortality_{b3_val}</v></c></row>'
+                    '<row r="2"><c r="A2" t="inlineStr"><is><t>P03</t></is></c><c r="B2" t="inlineStr"><is><t>alive</t></is></c></row>'
+                    f'<row r="3"><c r="A3" t="inlineStr"><is><t>P04</t></is></c><c r="B3" t="inlineStr"><is><t>{b3_val}</t></is></c></row>'
+                    "</sheetData></worksheet>"
+                )
+
+            px_hf_dead = tmp_p / "hdr_formula_dead.xlsx"
+            px_hf_alive = tmp_p / "hdr_formula_alive.xlsx"
+            px_hf_dead.write_bytes(_hdr_formula_xlsx("RESERVED_DEAD"))
+            px_hf_alive.write_bytes(_hdr_formula_xlsx("alive"))
+            prx_dead = ptd.profile_table(px_hf_dead, header_row=1, structure_only=True, design_columns=["plot_id"])
+            prx_alive = ptd.profile_table(px_hf_alive, header_row=1, structure_only=True, design_columns=["plot_id"])
+            self.assertEqual(prx_dead["status"], "complete")
+            self.assertNotIn("RESERVED_DEAD", json.dumps(prx_dead, allow_nan=False))
+            self.assertEqual(
+                {k: v for k, v in prx_dead.items() if k != "file_name"},
+                {k: v for k, v in prx_alive.items() if k != "file_name"},
+            )
+
+            px_r2 = tmp_p / "omitted_row1_header2.xlsx"
+            px_r2.write_bytes(
+                _make_one_sheet_xlsx(
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                    '<row r="2"><c r="A2" t="inlineStr"><is><t>plot_id</t></is></c><c r="B2" t="inlineStr"><is><t>mortality</t></is></c></row>'
+                    '<row r="3"><c r="A3" t="inlineStr"><is><t>P01</t></is></c><c r="B3" t="inlineStr"><is><t>RESERVED_XLSX_OUTCOME</t></is></c></row>'
+                    "</sheetData></worksheet>"
+                )
+            )
+            self.assertEqual(ptd.profile_table(px_r2, header_row=1, structure_only=True)["status"], "error")
+            rx_ok2 = ptd.profile_table(px_r2, header_row=2, structure_only=True, design_columns=["plot_id"])
+            self.assertEqual(rx_ok2["status"], "complete")
+            self.assertEqual([c["name"] for c in rx_ok2["columns"]], ["plot_id", "mortality"])
+            self.assertNotIn("RESERVED_XLSX_OUTCOME", json.dumps(rx_ok2))
+
+            # (j) A-R4-P1-01 CLI exact --max-output-bytes boundary with heavy JSON escaping + --no-header option:
+            buf_q = io.StringIO()
+            w_q = csv.writer(buf_q)
+            w_q.writerow(['"' * 2000])
+            w_q.writerow(["1.25"])
+            w_q.writerow(["2.50"])
+            p_quotes = tmp_p / "heavy_quotes.csv"
+            p_quotes.write_text(buf_q.getvalue(), encoding="utf-8")
+            proc_base = subprocess.run([sys.executable, "-B", str(SCRIPT_PATH), str(p_quotes)], capture_output=True, check=False)
+            self.assertEqual(proc_base.returncode, 0)
+            exact_b = len(proc_base.stdout)
+            proc_at_b = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), str(p_quotes), "--max-output-bytes", str(exact_b)],
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc_at_b.returncode, 0)
+            self.assertEqual(len(proc_at_b.stdout), exact_b)
+            proc_below_b = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), str(p_quotes), "--max-output-bytes", str(exact_b - 1)],
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc_below_b.returncode, 1)
+            self.assertLessEqual(len(proc_below_b.stdout), exact_b - 1)
+
+            p_nohdr = tmp_p / "headerless_sensitive.csv"
+            p_nohdr.write_text("P01,SECRET_ROW1_OUTCOME\nP02,alive\n", encoding="utf-8")
+            r_nohdr = ptd.profile_table(p_nohdr, no_header=True, structure_only=True, design_columns=["#1"])
+            self.assertEqual(r_nohdr["status"], "complete")
+            self.assertNotIn("SECRET_ROW1_OUTCOME", json.dumps(r_nohdr))
+
+            # (k) Codex R5 A-P0-01: Literal header '#2' on column 3 MUST NOT override explicit physical selector '#2' (column 2)!
+            p_hash_hdr = tmp_p / "literal_hash2_header.csv"
+            p_hash_hdr_alive = tmp_p / "literal_hash2_header_alive.csv"
+            p_hash_hdr.write_text("plot_id,design_grp,#2\nP01,A,alive\nP02,A,alive\nP03,B,alive\nP04,B,dead\n", encoding="utf-8")
+            p_hash_hdr_alive.write_text("plot_id,design_grp,#2\nP01,A,alive\nP02,A,alive\nP03,B,alive\nP04,B,alive\n", encoding="utf-8")
+            ph_d = ptd.profile_table(p_hash_hdr, structure_only=True, design_columns=["#2"])
+            ph_a = ptd.profile_table(p_hash_hdr_alive, structure_only=True, design_columns=["#2"])
+            self.assertEqual(ph_d["status"], "complete")
+            self.assertEqual(ph_d["approved_structural_columns"], ["design_grp"])
+            self.assertEqual(
+                {k: v for k, v in ph_d.items() if k != "file_name"},
+                {k: v for k, v in ph_a.items() if k != "file_name"},
+            )
+
+            # (l) Codex R6 A-R6-P0-01: Out-of-order XLSX <row r="2"> appearing before <row r="1"> must still detect row 1 formula header!
+            px_ooo_dead = tmp_p / "ooo_row2_before_row1_dead.xlsx"
+            px_ooo_alive = tmp_p / "ooo_row2_before_row1_alive.xlsx"
+            for xp, b3_v in ((px_ooo_dead, "RESERVED_OOO_DEAD"), (px_ooo_alive, "alive")):
+                xp.write_bytes(
+                    _make_one_sheet_xlsx(
+                        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                        '<row r="2"><c r="A2" t="inlineStr"><is><t>P01</t></is></c><c r="B2" t="inlineStr"><is><t>alive</t></is></c></row>'
+                        '<row r="1"><c r="A1" t="inlineStr"><is><t>plot_id</t></is></c>'
+                        f'<c r="B1" t="str"><f>"mortality_"&amp;B3</f><v>mortality_{b3_v}</v></c></row>'
+                        f'<row r="3"><c r="A3" t="inlineStr"><is><t>P02</t></is></c><c r="B3" t="inlineStr"><is><t>{b3_v}</t></is></c></row>'
+                        "</sheetData></worksheet>"
+                    )
+                )
+            po_d = ptd.profile_table(px_ooo_dead, structure_only=True, design_columns=["plot_id"])
+            po_a = ptd.profile_table(px_ooo_alive, structure_only=True, design_columns=["plot_id"])
+            self.assertEqual(po_d["status"], "complete")
+            self.assertNotIn("RESERVED_OOO_DEAD", json.dumps(po_d, allow_nan=False))
+            self.assertEqual(
+                {k: v for k, v in po_d.items() if k != "file_name"},
+                {k: v for k, v in po_a.items() if k != "file_name"},
+            )
+
     def test_no_network_imports_in_scripts(self) -> None:
         banned = re.compile(r"\b(urllib|http\.client|socket|requests|httpx|aiohttp|ftplib)\b")
         banned_ast_roots = {
@@ -646,6 +1073,7 @@ class TestRepositoryPrivacyHygiene(unittest.TestCase):
             "ORCHESTRATION_SPEC.md",
             "CLI_CAPABILITIES_PROBE.md",
             "CONTRACT_PROBE_P1_P9.md",
+            "CONTRACT_PROBE_P10_CODEX.md",
             "design_orchestration_gemini.md",
             "design_orchestration_claude.md",
             "critique_orch_gemini_on_claude.md",
@@ -655,14 +1083,22 @@ class TestRepositoryPrivacyHygiene(unittest.TestCase):
             "codex_absence_record.md",
             "PROJECT_SPEC.md",
         }
-        patterns = [
-            re.compile(r"[A-Za-z]:\\Users\\[A-Za-z0-9_.-]+", re.IGNORECASE),
-            re.compile(r"/(?:Users|home)/[A-Za-z0-9_.-]+/"),
-            re.compile(r"\b(?:ghp|gho|github_pat)_[A-Za-z0-9_]{16,}\b"),
-            re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
-            re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+        named_patterns: list[tuple[str, re.Pattern[str]]] = [
+            ("WIN_USER_HOME_PATH", re.compile(r"[A-Za-z]:" + r"\\Users\\" + r"[A-Za-z0-9_.-]+", re.IGNORECASE)),
+            ("POSIX_USER_HOME_PATH", re.compile(r"/(?:Users|home)/[A-Za-z0-9_.-]+/")),
+            ("GITHUB_PAT_TOKEN", re.compile(r"\b(?:ghp|gho|github_pat)_[A-Za-z0-9_]{16,}\b")),
+            ("API_SECRET_TOKEN", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
+            ("EMAIL_ADDRESS", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
         ]
 
+        # A-P1-15: Verify .gitignore protects default research workspace and long-term memory directories
+        gitignore_path = REPO_ROOT / ".gitignore"
+        self.assertTrue(gitignore_path.is_file(), "Missing .gitignore in repository root")
+        gitignore_text = gitignore_path.read_text(encoding="utf-8")
+        self.assertIn("_RESEARCH_DISCOVERY", gitignore_text)
+        self.assertIn("_LONG_TERM_MEMORY", gitignore_text)
+
+        # A-P2-03: Scan EVERY repository file (including this test file) and never print matched secrets in error messages
         for path in REPO_ROOT.rglob("*"):
             if ".git" in path.parts or "__pycache__" in path.parts:
                 continue
@@ -670,26 +1106,31 @@ class TestRepositoryPrivacyHygiene(unittest.TestCase):
                 self.assertNotIn(path.name, forbidden_files, f"Internal file leaked into repo: {path.name}")
                 text = path.read_text(encoding="utf-8", errors="replace")
                 rel = str(path.relative_to(REPO_ROOT))
-                if path.resolve() != Path(__file__).resolve():
-                    for pat in patterns:
-                        m = pat.search(text)
-                        self.assertIsNone(
-                            m,
-                            f"Privacy pattern '{pat.pattern}' matched in {rel}: {m.group(0) if m else ''}",
-                        )
+                for line_no, line in enumerate(text.splitlines(), start=1):
+                    for rule_id, pat in named_patterns:
+                        if pat.search(line) is not None:
+                            self.fail(f"Privacy rule '{rule_id}' triggered in {rel}:{line_no} (matched text redacted)")
 
     def test_env_supplied_private_terms_zero_hits(self) -> None:
         extra_terms_raw = os.environ.get("ECO_DISCOVERY_PRIVATE_TERMS", "").strip()
         if not extra_terms_raw:
-            self.skipTest("ECO_DISCOVERY_PRIVATE_TERMS not set in environment; external wordlist check skipped.")
+            self.skipTest(
+                "Supplementary CI notice: ECO_DISCOVERY_PRIVATE_TERMS is unset; "
+                "standard repository privacy pattern checks ran, external wordlist check not configured."
+            )
         extra_terms = [t.strip() for t in extra_terms_raw.split("|") if t.strip()]
         for path in REPO_ROOT.rglob("*"):
             if ".git" in path.parts or "__pycache__" in path.parts or not path.is_file():
                 continue
-            text = path.read_text(encoding="utf-8", errors="replace").lower()
+            text = path.read_text(encoding="utf-8", errors="replace")
             rel = str(path.relative_to(REPO_ROOT))
-            for term in extra_terms:
-                self.assertNotIn(term.lower(), text, f"Env-supplied private term matched in {rel}")
+            for line_no, line in enumerate(text.splitlines(), start=1):
+                low_line = line.lower()
+                for t_idx, term in enumerate(extra_terms, start=1):
+                    if term.lower() in low_line:
+                        self.fail(
+                            f"Env-supplied private term #{t_idx} matched in {rel}:{line_no} (matched text redacted)"
+                        )
 
 
 if __name__ == "__main__":

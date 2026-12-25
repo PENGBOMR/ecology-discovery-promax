@@ -63,8 +63,8 @@ Work from cheap and common to costly and rare. Stop when an explanation accounts
 | Algebraic identity | A term regressed on its own component |
 | Shared denominator | Correlation between A/C and B/C driven by C |
 | Shared numerator or product | Correlation between A×B and A |
-| Compositional closure | Forced negative association because parts sum to a constant |
-| Change against baseline | Negative slope of (Y − X) on X. Independent, equal-variance draws give r ≈ −0.71. Even when X and Y are strongly positively correlated, measurement error or transient noise in X still produces a spurious negative slope |
+| Compositional closure | Constant-sum closure constrains covariance sums ($\sum_{j\neq i}\mathrm{Cov}(X_i,X_j)=-\mathrm{Var}(X_i)$): two nonconstant complementary parts correlate at $-1$, whereas with $\ge 3$ parts individual pairwise correlations may have either sign; evaluate against an appropriate compositional null or independent absolute measurements |
+| Change against baseline | Slope of $(Y-X)$ on $X$ equals $\mathrm{Cov}(X,Y)/\mathrm{Var}(X)-1$ ($r\approx -0.71$ for independent equal-variance draws): baseline measurement noise or $\mathrm{Cov}(X,Y)<\mathrm{Var}(X)$ creates a negative slope without regulation, though sufficiently larger variance in $Y$ with strong positive correlation can leave the observed slope positive |
 | Regression to the mean | Units chosen for extreme values move toward the average on resampling |
 
 **Check**: work through the formula, then permute or simulate the raw components with no biological link and apply the same calculation. Compare the observed pattern with that baseline, not with zero. For change against baseline, simulate a shared true value plus realistic error in X and Y; permuting them would erase their real correlation.
@@ -94,7 +94,7 @@ Only what remains after 2.1–2.5 deserves a new mechanism, and it is still `HYP
 
 | Outcome | Assign when | Next step |
 |---|---|---|
-| `Artifact` | Measurement, QC truncation, unit or formula error, shared denominator, closure or a shared upstream product reproduces the pattern | Correct it, re-examine dependent results, and record the cause |
+| `Artifact` | Measurement, QC truncation, unit or formula error, shared denominator, compositional-closure distortion (versus a compositional null or absolute load) or a shared upstream product reproduces the pattern | Correct it, re-examine dependent results, and record the cause |
 | `Real Phenomenon — Re-attributed Level/Mechanism` | The pattern is real but arises at a different level or from a different process than first supposed | Rewrite the question at the correct level and build rivals there |
 | `Currently Inseparable` | Artificial and natural coordinates coincide, or a needed variable such as bulk density or absolute abundance is missing | Name the smallest observation that would separate them |
 

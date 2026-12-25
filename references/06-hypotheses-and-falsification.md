@@ -44,7 +44,7 @@ Two mechanisms often predict the same direction. Then the sign has no discrimina
 - Include each explanation that a knowledgeable opponent would support. There is no quota. Two real rivals are better than seven decorative ones.
 - State each as a mechanism with an actor, a process and a consequence, not as a variable name.
 - Mark each pair as **competing** (both cannot be the main explanation) or **coexisting** (both can operate). For coexisting mechanisms, ask how much each contributes and where dominance switches. Do not ask which one is true.
-- Merge hypotheses that make the same predictions in every feasible contrast. They are one hypothesis for this study.
+- Preserve distinct mechanisms that make identical predictions across currently feasible contrasts (`D28`): group them explicitly as an observational-equivalence class for the present design and record which added observation or manipulation would separate them.
 
 **Strawman check**: would someone who favors this rival accept the wording? What is the best existing evidence for it? If neither answer is available, the rival has not been built.
 

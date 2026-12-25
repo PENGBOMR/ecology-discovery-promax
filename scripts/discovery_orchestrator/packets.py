@@ -1,15 +1,15 @@
 """Allow-list packet builders for Phases 1, 2, 4, 5, and 7.
 
-Packets are assembled from structured fields, never from free workspace prose.
-Interpretive, popularity, and identity fields are withheld, and local paths are
+Packets are assembled from typed schemas, never from free workspace prose.
+Interpretive, popularity, row-level, and identity fields are withheld, and local paths are
 redacted before any text can leave the workspace.
 """
 
 from __future__ import annotations
 
 import ast
-import io
 import json
+import math
 import re
 import tokenize
 import warnings
@@ -26,10 +26,19 @@ from .models import (
     SearchPrivacyError,
     sha256_text,
 )
+from .privacy_guard import (
+    _DIRECTIONAL_CHANGE_RE,
+    _OUTCOME_SENTENCE_RE,
+    _TABULAR_ROW_LINE_RE,
+    _UNIT_ID_MENTION_RE,
+    _UNIT_TERMS,
+    screen_query,
+    strip_code_comments_and_docstrings,
+)
 
-# --- Python source cleaning ---
+# --- Python source cleaning (unified AST-preserving implementation, B-P1-17) ---
 
-_SOURCE_ERRORS = (SyntaxError, ValueError, tokenize.TokenError, RecursionError, MemoryError)
+_SOURCE_ERRORS = (SyntaxError, ValueError, tokenize.TokenError, IndentationError, RecursionError, MemoryError)
 
 
 def _parse_python(source: str) -> ast.Module:
@@ -38,158 +47,15 @@ def _parse_python(source: str) -> ast.Module:
         return ast.parse(source)
 
 
-def _is_bare_string(stmt: ast.stmt) -> bool:
-    if not isinstance(stmt, ast.Expr):
-        return False
-    value = stmt.value
-    return isinstance(value, ast.JoinedStr) or (isinstance(value, ast.Constant) and isinstance(value.value, str))
-
-
-def _statement_lists(tree: ast.Module) -> Iterator[tuple[ast.AST, str, list[ast.stmt]]]:
-    for node in ast.walk(tree):
-        for name in ("body", "orelse", "finalbody"):
-            statements = getattr(node, name, None)
-            if isinstance(statements, list) and statements:
-                yield node, name, statements
-
-
-def _unparse_without_strings(tree: ast.Module) -> str:
-    for node, name, statements in list(_statement_lists(tree)):
-        kept = [s for s in statements if not _is_bare_string(s)]
-        if not kept and not isinstance(node, ast.Module):
-            kept = [ast.Pass()]
-        setattr(node, name, kept)
-    return ast.unparse(ast.fix_missing_locations(tree)) + "\n"
-
-
-def _inline_comment_start(line: str) -> int:
-    """Return the index of the first unquoted ``#`` in one line, or -1."""
-    quote = ""
-    opened_at = 0
-    index = 0
-    while index < len(line):
-        char = line[index]
-        if quote:
-            if char == "\\":
-                index += 2
-                continue
-            if line.startswith(quote, index):
-                index += len(quote)
-                quote = ""
-                continue
-        elif char in "\"'":
-            quote = char * 3 if line.startswith(char * 3, index) else char
-            opened_at = index
-            index += len(quote)
-            continue
-        elif char == "#":
-            return index
-        index += 1
-    # A quote that never closes on its line does not protect a later comment.
-    return line.find("#", opened_at) if quote else -1
-
-
-def _strip_comments_best_effort(text: str) -> str:
-    """Strip ``#`` comments from source that cannot be parsed or fully tokenized."""
-    comment_starts: dict[int, int] = {}
-    last_row = 0
-    complete = False
-    try:
-        for token in tokenize.generate_tokens(io.StringIO(text).readline):
-            last_row = max(last_row, token.end[0])
-            if token.type == tokenize.COMMENT:
-                comment_starts[token.start[0]] = token.start[1]
-        complete = True
-    except _SOURCE_ERRORS:
-        pass
-
-    kept: list[str] = []
-    for row, line in enumerate(text.split("\n"), 1):
-        start = comment_starts.get(row, -1)
-        if start < 0 and not complete and row >= last_row:
-            start = _inline_comment_start(line)
-        if start < 0:
-            kept.append(line)
-        elif line[:start].strip():
-            kept.append(line[:start].rstrip())
-    return "\n".join(kept)
-
-
 def strip_python_comments_and_docstrings(source: str) -> str:
-    """Remove comments and docstrings while keeping other code unchanged.
-
-    Other bare string and f-string statements can carry the same prose as
-    docstrings, so they are removed too. Source that cannot be parsed loses its
-    full-line and inline ``#`` comments only.
-    """
-    text = source.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    try:
-        tree = _parse_python(text)
-        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
-    except _SOURCE_ERRORS:
-        return _strip_comments_best_effort(text)
-
-    lines = text.split("\n")
-    line_starts = [0]
-    for line in lines:
-        line_starts.append(line_starts[-1] + len(line) + 1)
-
-    def byte_offset(lineno: int, byte_col: int) -> int:
-        prefix = lines[lineno - 1].encode("utf-8")[:byte_col].decode("utf-8")
-        return line_starts[lineno - 1] + len(prefix)
-
-    def widen_to_full_line(start: int, end: int) -> tuple[int, int]:
-        line_start = text.rfind("\n", 0, start) + 1
-        newline = text.find("\n", end)
-        line_end = len(text) if newline < 0 else newline
-        if text[line_start:start].strip() or text[end:line_end].strip():
-            return start, end
-        return line_start, min(line_end + 1, len(text))
-
-    edits: list[tuple[int, int, str]] = []
-    for node, _name, statements in _statement_lists(tree):
-        bare = [s for s in statements if _is_bare_string(s)]
-        body_needs_pass = len(bare) == len(statements) and not isinstance(node, ast.Module)
-        for index, stmt in enumerate(bare):
-            start = byte_offset(stmt.lineno, stmt.col_offset)
-            end = byte_offset(stmt.end_lineno or stmt.lineno, stmt.end_col_offset or 0)
-            if body_needs_pass and index == 0:
-                edits.append((start, end, "pass"))
-                continue
-            separator = re.compile(r"[ \t]*;[ \t]*").match(text, end)
-            if separator:
-                end = separator.end()
-            edits.append((*widen_to_full_line(start, end), ""))
-    for token in tokens:
-        if token.type == tokenize.COMMENT:
-            start = line_starts[token.start[0] - 1] + token.start[1]
-            end = start + len(token.string)
-            while start > 0 and text[start - 1] in " \t":
-                start -= 1
-            edits.append((*widen_to_full_line(start, end), ""))
-
-    pieces: list[str] = []
-    cursor = 0
-    for start, end, replacement in sorted(edits):
-        start = max(start, cursor)
-        if end <= start:
-            continue
-        pieces += [text[cursor:start], replacement]
-        cursor = end
-    pieces.append(text[cursor:])
-    cleaned = "".join(pieces)
-    try:
-        _parse_python(cleaned)
-    except (SyntaxError, ValueError):
-        # Unusual layouts, such as a parenthesised docstring, are rebuilt from the tree.
-        return _unparse_without_strings(tree)
-    return cleaned
+    """Remove comments and pure constant docstring literals while keeping executable expressions & f-string calls intact (D38, B-P1-17)."""
+    return strip_code_comments_and_docstrings(source)
 
 
 def _is_parseable(source: str) -> bool:
     try:
         _parse_python(source.lstrip("\ufeff"))
-    except (SyntaxError, ValueError, RecursionError, MemoryError):
+    except _SOURCE_ERRORS:
         return False
     return True
 
@@ -199,7 +65,6 @@ def _is_parseable(source: str) -> bool:
 _PATH_PLACEHOLDER = "[path_redacted]"
 _CONTACT_PLACEHOLDER = "[contact removed]"
 _SEP = r"[\\/]+"
-# An unquoted path component never contains whitespace, so prose after a path survives.
 _COMP = r"[^\s\\/\"'`<>|*?:]+"
 _COMPS = rf"{_COMP}(?:{_SEP}{_COMP})*[\\/]*"
 _HOME_PATH_RE = re.compile(
@@ -208,14 +73,12 @@ _HOME_PATH_RE = re.compile(
 )
 _WINDOWS_PATH_RE = re.compile(rf"(?<![A-Za-z0-9])[A-Za-z]:{_SEP}(?:{_COMPS})?")
 _SHARE_PATH_RE = re.compile(rf"(?<![\\\w:])\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9._$-]+(?:{_SEP}{_COMP})*[\\/]*")
-# Only rooted system or mount prefixes count, so units such as mg/L or g/m2/yr never match.
 _POSIX_PATH_RE = re.compile(
     r"(?<![\w./\\])(?:file://)?/(?:mnt|media|var|tmp|opt|srv|data|root|private|Volumes|workspace|work|projects|"
     rf"scratch|usr|etc)/+(?:{_COMPS})?"
 )
 _TILDE_PATH_RE = re.compile(rf"(?<!\w)~{_SEP}(?:{_COMPS})?")
 _PATH_PATTERNS = (_HOME_PATH_RE, _WINDOWS_PATH_RE, _SHARE_PATH_RE, _POSIX_PATH_RE, _TILDE_PATH_RE)
-# Quotation marks delimit a path exactly, so a quoted drive or home path may contain spaces.
 _QUOTED_PATH_RE = re.compile(
     r"([\"'`])(?:[A-Za-z]:[\\/]|[\\/]+(?:Users|home)[\\/])[^\"'`<>|*?\r\n]*\1", re.IGNORECASE
 )
@@ -256,7 +119,6 @@ def _display_name(raw: Any) -> str:
     """Return a path-free name; neutralise names that state a conclusion."""
     name = str(raw).strip()
     if _ROOTED_NAME_RE.match(name):
-        # A file name is kept for reference; a bare private directory is not.
         last = re.split(r"[\\/]+", name.rstrip("\\/"))[-1]
         if _contains_private_location(name) and not _FILE_NAME_RE.fullmatch(last):
             name = _PATH_PLACEHOLDER
@@ -335,8 +197,6 @@ def _walk(value: Any, key: str = "") -> Iterator[tuple[str, Any]]:
             yield from _walk(child, key)
 
 
-# Only the multi-word labels are scrubbed inside prose. The remaining label is also an
-# ordinary noun in protocols, so it is withheld only when it is the entire value.
 _LABEL_RE = re.compile(
     r"Real Phenomenon(?:\s*[\u2014\u2013-]+\s*Re-attributed Level/Mechanism)?|Currently Inseparable",
     re.IGNORECASE,
@@ -436,9 +296,51 @@ def _reject_memory(value: Any, where: str) -> None:
             )
 
 
-# --- Phase 1: facts-only brief ---
+# --- Phase 1: facts-only brief (strict typed schema, B4 & B-P0-09) ---
 
-_INTERPRETIVE_EXACT = frozenset({"classification", "triage", "claims", "findings", "abstract", "discussion"})
+_ROW_OR_ASSOCIATION_EXACT = frozenset(
+    {
+        "classification",
+        "triage",
+        "claims",
+        "findings",
+        "abstract",
+        "discussion",
+        "design_statements",
+        "protocol_design_statements",
+        "row_examples",
+        "sample_rows",
+        "raw_rows",
+        "data_rows",
+        "observations",
+        "records",
+        "examples",
+        "head",
+        "tail",
+        "preview",
+        "r",
+        "r2",
+        "r_squared",
+        "rho",
+        "tau",
+        "beta",
+        "slope",
+        "coef",
+        "coefficient",
+        "se",
+        "t_stat",
+        "f_stat",
+        "z_score",
+        "chi2",
+        "p",
+        "pval",
+        "p_val",
+        "cov",
+        "covariance",
+        "cor",
+        "corr",
+    }
+)
 _INTERPRETIVE_TOKENS = (
     "causal",
     "conclusion",
@@ -464,60 +366,697 @@ _INTERPRETIVE_TOKENS = (
     "significan",
     "memory_matches",
     "journal",
+    "row_example",
+    "sample_row",
+    "raw_observation",
 )
-_PROFILE_TOKENS = (
-    "file",
-    "path",
-    "name",
-    "asset",
-    "table",
-    "sheet",
-    "row",
-    "col",
-    "header",
-    "type",
-    "missing",
-    "numeric",
-    "summary",
-    "univariate",
-    "departure",
-    "anomal",
-    "structure",
-    "formula",
-    "group",
-    "invarian",
-    "unit",
-    "duplicate",
-    "hidden",
-    "constant",
-    "count",
-    "range",
-    "min",
-    "max",
-    "quantile",
-    "partition",
-    "key",
-    "date",
-    "time",
-    "scan",
-    "algebra",
-    "closure",
-    "sum",
-    "driver_level",
-    "error_source",
-    "observation",
-    "variable",
-    "sha256",
-    "warn",
-    "sentinel",
-    "censor",
-    "scope_limitation",
+
+# Exact top-level allow-list for discovery_profiles entries (replacing substring _PROFILE_TOKENS; B-P0-09)
+_ALLOWED_PROFILE_TOP_KEYS = frozenset(
+    {
+        "status",
+        "partition_profiled",
+        "row_count",
+        "column_count",
+        "col_count",
+        "columns",
+        "xlsx_formulas",
+        "active_sheet",
+        "worksheets",
+        "candidate_structures",
+        "group_diagnostics",
+        "exact_duplicate_rows",
+        "design_key_duplicate_rows",
+        "sha256",
+        "encoding",
+        "delimiter",
+        "univariate_summary",
+        "numeric_summary",
+        "missingness",
+        "warnings",
+    }
+)
+_STRUCTURAL_WARNING_RE = re.compile(
+    r"\b(?:censoring|unparsed|sentinel|missing|duplicate|header|formula|encoding|underflow|constant|truncated|delimiter)\b",
+    re.IGNORECASE,
+)
+_ALLOWED_GROUP_DIAG_KEYS = frozenset(
+    {
+        "group_column",
+        "group_count",
+        "replicated_group_count",
+        "quantitative_replicated_group_count",
+        "singleton_group_count",
+        "missing_group_rows",
+        "min_group_size",
+        "median_group_size",
+        "max_group_size",
+        "sentinel_adjusted_max_group_missing_rate",
+        "invariant_within_groups",
+    }
+)
+_ALLOWED_CANDIDATE_STRUCT_KEYS = frozenset(
+    {
+        "kind",
+        "expression",
+        "columns",
+        "target_sum",
+        "scale_constant",
+        "complete_rows",
+        "fitting_rows",
+        "zero_compatible_rows",
+        "zero_contradiction_rows",
+        "match_rate",
+        "fitting_row_match_rate",
+        "null_permutation_match_rate",
+        "shuffle_scheme",
+        "shuffle_diagnostic_only",
+        "low_variation_warning",
+        "partial_overlap_duplicate_hint",
+        "rounding_interval_similarity_hint",
+        "ulp_near_equal_numeric_column_hint",
+    }
+)
+_ALLOWED_XLSX_FORMULA_KEYS = frozenset(
+    {
+        "column",
+        "formula_cell_count",
+        "data_row_count",
+        "referenced_columns",
+        "referenced_column_positions_1based",
+        "referenced_excel_columns",
+        "distinct_normalized_patterns",
+        "normalized_patterns",
+        "literals_sanitized",
+    }
+)
+_ALLOWED_DESIGN_DOC_KEYS = frozenset(
+    {
+        "file_name",
+        "doc_format",
+        "detected_units",
+        "detected_counts",
+        "instruments_and_products",
+        "quarantined_count",
+        "exposure_status",
+    }
+)
+_ALLOWED_DESIGN_TOP_KEYS = frozenset(
+    {
+        "protocol_documents",
+        "study_type",
+        "study_design",
+        "design_type",
+        "independent_unit",
+        "sampling_units",
+        "sampling_hierarchy",
+        "unit_hierarchy",
+        "hierarchy",
+        "n_units",
+        "unit_counts",
+        "temporal_grain",
+        "spatial_grain",
+        "instruments",
+        "instruments_and_products",
+        "products",
+        "treatments",
+        "blocking",
+        "note",
+        "notes",
+        "sampling_notes",
+        "scope",
+    }
+)
+_ALLOWED_PROVENANCE_KEYS = frozenset(
+    {
+        "exposure_status",
+        "holdout_status",
+        "unit_column",
+        "unsplittable_files",
+        "dropped_missing_unit_rows",
+        "canonical_unit_merges",
+        "total_files",
+        "discovery_unit_count",
+        "holdout_unit_count",
+        "partition_rule",
+        "holdout_rule",
+    }
+)
+_ALLOWED_COLUMN_KEYS = frozenset(
+    {
+        "name",
+        "index",
+        "inferred_kind",
+        "type",
+        "missing_count",
+        "missing_rate",
+        "non_missing_count",
+        "effective_distinct_levels",
+        "distinct_count",
+        "is_constant",
+        "suppression_reason",
+        "suspected_sentinel_count",
+        "sentinel_tokens",
+        "unparsed_token_count",
+        "unsupported_numeric_count",
+        "censoring_tokens",
+        "numeric_summary",
+        "quantiles",
+        "unit_hint",
+        "formula_count",
+    }
+)
+_ALLOWED_NUMERIC_SUMMARY_KEYS = frozenset(
+    {
+        "count",
+        "n",
+        "min",
+        "max",
+        "mean",
+        "median",
+        "sd",
+        "std",
+        "iqr",
+        "mad",
+        "q05",
+        "q10",
+        "q25",
+        "q50",
+        "q75",
+        "q90",
+        "q95",
+        "zero_count",
+        "negative_count",
+        "missing_count",
+        "missing_rate",
+    }
 )
 _NAME_KEYS = ("display_name", "file_name", "filename", "file", "relpath", "path", "asset", "table", "name")
+_APPROVED_VALUE_PARTITIONS = frozenset({"discovery", "full_no_holdout", "structure_only_withheld"})
 
 
 def _is_interpretive(key: str) -> bool:
-    return key in _INTERPRETIVE_EXACT or any(token in key for token in _INTERPRETIVE_TOKENS)
+    return key in _ROW_OR_ASSOCIATION_EXACT or any(token in key for token in _INTERPRETIVE_TOKENS)
+
+
+def _filter_numeric_summary_schema(raw_ns: Any, withheld: list[int]) -> dict[str, Any]:
+    rec = _record(raw_ns) if isinstance(raw_ns, Mapping) else {}
+    out: dict[str, Any] = {}
+    for k, v in rec.items():
+        if k in _ALLOWED_NUMERIC_SUMMARY_KEYS and _is_finite_number(v):
+            out[k] = v
+        else:
+            withheld[0] += 1
+    return out
+
+
+def _filter_group_diagnostics_schema(raw_gd: Any, withheld: list[int]) -> dict[str, Any]:
+    if not isinstance(raw_gd, Mapping):
+        withheld[0] += 1
+        return {}
+    rec = _record(raw_gd)
+    out: dict[str, Any] = {}
+    for k, v in rec.items():
+        if k not in _ALLOWED_GROUP_DIAG_KEYS:
+            withheld[0] += 1
+            continue
+        if k == "group_column" and isinstance(v, str) and len(v) <= 80:
+            out[k] = v
+        elif k == "invariant_within_groups" and isinstance(v, Sequence) and not isinstance(v, str):
+            out[k] = [str(x)[:80] for x in v if isinstance(x, str)]
+        elif k != "group_column" and k != "invariant_within_groups" and _is_finite_number(v):
+            out[k] = v
+        else:
+            withheld[0] += 1
+    return out
+
+
+_DESIGN_STRING_ONLY_KEYS = frozenset(
+    {
+        "study_type",
+        "study_design",
+        "design_type",
+        "independent_unit",
+        "temporal_grain",
+        "spatial_grain",
+        "blocking",
+        "note",
+        "notes",
+        "sampling_notes",
+        "scope",
+    }
+)
+_DESIGN_STR_OR_STR_SEQ_KEYS = frozenset(
+    {
+        "sampling_units",
+        "sampling_hierarchy",
+        "unit_hierarchy",
+        "hierarchy",
+        "instruments",
+        "instruments_and_products",
+        "products",
+        "treatments",
+    }
+)
+_VALID_UNIT_COUNT_KEYS = frozenset(
+    {
+        *_UNIT_TERMS,
+        *(f"{u}s" for u in _UNIT_TERMS),
+        *(f"{u}_count" for u in _UNIT_TERMS),
+        "replicates",
+        "replicate_count",
+        "treatments",
+        "treatment_count",
+        "strata",
+        "stratum_count",
+        "clusters",
+        "cluster_count",
+        "units",
+        "unit_count",
+    }
+)
+
+
+_INDIVIDUAL_UNIT_INSTANCE_RE = re.compile(
+    r"\b(?:site|plot|block|station|transect|watershed|catchment|quadrat|collar|chamber|paddock|"
+    r"mesocosm|sample|specimen|individual|tree|core)\s+"
+    r"(?!(?:level|levels|scale|scales|size|sizes|area|areas|count|counts|design|designs|"
+    r"hierarchy|structure|id|ids|code|codes|column|columns|key|keys|unit|units|number|numbers|"
+    r"and|or|in|of|per|within|between|across|from|to|with|without|by|for|at|on)\b)"
+    r"[A-Za-z0-9_.\-]{1,32}\b",
+    re.IGNORECASE,
+)
+_OBSERVATION_VALUE_CLAUSE_RE = re.compile(
+    r"(?:"
+    r"\b(?:recorded|observed|measured|yielded|registered|logged|weighed|averaged|totaled|reached|exhibited)\b"
+    r"[^.;\n]{0,60}(?<![A-Za-z0-9_])[+\-]?(?:\d+(?:\.\d+)?|\.\d+)\b"
+    r"|"
+    r"\b(?:biomass|flux|respiration|concentration|density|yield|abundance|richness|moisture|temperature|"
+    r"carbon|nitrogen|nitrate|ammonium|phosphorus|discharge|runoff)\b"
+    r"\s+(?:of|at|was|were|is|equals?|=|:)\s*[+\-]?(?:\d+(?:\.\d+)?|\.\d+)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_safe_design_string(raw: str, *, max_len: int = 240, reject_observations: bool = False) -> str | None:
+    cleaned = _strip_local_paths(raw).strip()
+    if not cleaned or len(cleaned) > max_len:
+        return None
+    if (
+        _OUTCOME_SENTENCE_RE.search(cleaned)
+        or _DIRECTIONAL_CHANGE_RE.search(cleaned)
+        or _TABULAR_ROW_LINE_RE.match(cleaned)
+        or _UNIT_ID_MENTION_RE.search(cleaned)
+        or _OBSERVATION_VALUE_CLAUSE_RE.search(cleaned)
+        or "%" in cleaned
+    ):
+        return None
+    if reject_observations and _INDIVIDUAL_UNIT_INSTANCE_RE.search(cleaned):
+        return None
+    if len(re.findall(r"\b-?\d+\.\d+\b", cleaned)) >= 2:
+        return None
+    return cleaned
+
+
+def _filter_design_facts_schema(raw_df: Mapping[str, Any], withheld: list[int]) -> dict[str, Any]:
+    rec = _record(raw_df)
+    out: dict[str, Any] = {}
+    for k, v in rec.items():
+        if k not in _ALLOWED_DESIGN_TOP_KEYS or _is_interpretive(k):
+            withheld[0] += 1
+            continue
+        if k == "protocol_documents":
+            if not (isinstance(v, Sequence) and not isinstance(v, (str, bytes))):
+                withheld[0] += 1
+                continue
+            docs_out: list[dict[str, Any]] = []
+            for doc in v:
+                if not isinstance(doc, Mapping):
+                    withheld[0] += 1
+                    continue
+                d_rec = _record(doc)
+                d_clean: dict[str, Any] = {}
+                for dk, dv in d_rec.items():
+                    if dk not in _ALLOWED_DESIGN_DOC_KEYS:
+                        if dk != "design_statements" or dv:
+                            withheld[0] += 1
+                        continue
+                    if dk == "quarantined_count":
+                        if isinstance(dv, int) and not isinstance(dv, bool) and dv >= 0:
+                            d_clean[dk] = dv
+                        else:
+                            withheld[0] += 1
+                    elif dk in {"file_name", "doc_format", "exposure_status"}:
+                        if isinstance(dv, str) and len(dv.strip()) <= 120:
+                            d_clean[dk] = _display_name(dv) if dk == "file_name" else dv.strip()
+                        else:
+                            withheld[0] += 1
+                    elif dk in {"detected_units", "detected_counts", "instruments_and_products"}:
+                        if isinstance(dv, Sequence) and not isinstance(dv, (str, bytes)):
+                            kept_els: list[str] = []
+                            bad_el = False
+                            for el in dv:
+                                if not isinstance(el, str):
+                                    bad_el = True
+                                    break
+                                s_el = _is_safe_design_string(el, max_len=80)
+                                if s_el is None:
+                                    bad_el = True
+                                    break
+                                kept_els.append(s_el)
+                            if not bad_el:
+                                d_clean[dk] = kept_els
+                            else:
+                                withheld[0] += 1
+                        else:
+                            withheld[0] += 1
+                    else:
+                        withheld[0] += 1
+                if d_clean:
+                    docs_out.append(d_clean)
+            out[k] = docs_out
+        elif k == "n_units":
+            if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                out[k] = v
+            else:
+                withheld[0] += 1
+        elif k == "unit_counts":
+            if isinstance(v, Mapping):
+                uc_clean: dict[str, int] = {}
+                for mk, mv in v.items():
+                    mk_norm = _canon(mk)
+                    if (
+                        mk_norm in _VALID_UNIT_COUNT_KEYS
+                        and not _is_interpretive(mk_norm)
+                        and not _UNIT_ID_MENTION_RE.search(str(mk))
+                        and isinstance(mv, int)
+                        and not isinstance(mv, bool)
+                        and mv >= 0
+                    ):
+                        uc_clean[mk_norm] = mv
+                    else:
+                        withheld[0] += 1
+                if uc_clean:
+                    out[k] = uc_clean
+            else:
+                withheld[0] += 1
+        elif k in _DESIGN_STR_OR_STR_SEQ_KEYS:
+            if isinstance(v, str):
+                s_val = _is_safe_design_string(v, max_len=200)
+                if s_val is not None:
+                    out[k] = s_val
+                else:
+                    withheld[0] += 1
+            elif isinstance(v, Sequence) and not isinstance(v, (str, bytes)):
+                seq_clean: list[str] = []
+                for el in v:
+                    if isinstance(el, str):
+                        s_el = _is_safe_design_string(el, max_len=80)
+                        if s_el is not None:
+                            seq_clean.append(s_el)
+                        else:
+                            withheld[0] += 1
+                    else:
+                        withheld[0] += 1
+                if seq_clean:
+                    out[k] = seq_clean
+            else:
+                withheld[0] += 1
+        elif k in _DESIGN_STRING_ONLY_KEYS:
+            if isinstance(v, str):
+                s_val = _is_safe_design_string(
+                    v,
+                    max_len=240,
+                    reject_observations=(k in {"note", "notes", "sampling_notes", "scope"}),
+                )
+                if s_val is not None:
+                    out[k] = s_val
+                else:
+                    withheld[0] += 1
+            else:
+                withheld[0] += 1
+        else:
+            withheld[0] += 1
+    return out
+
+
+def _filter_provenance_schema(raw_prov: Mapping[str, Any], withheld: list[int]) -> dict[str, Any]:
+    rec = _record(raw_prov)
+    out: dict[str, Any] = {}
+    for k, v in rec.items():
+        if k not in _ALLOWED_PROVENANCE_KEYS or _is_interpretive(k):
+            withheld[0] += 1
+            continue
+        if v is None or isinstance(v, (int, float, bool)):
+            out[k] = v
+        elif isinstance(v, str) and len(v) <= 120:
+            out[k] = _display_name(v) if k == "unit_column" else v[:120]
+        elif k == "unsplittable_files" and isinstance(v, Sequence) and not isinstance(v, str):
+            out[k] = [_display_name(str(x)) for x in v if isinstance(x, str)]
+        elif k in {"dropped_missing_unit_rows", "canonical_unit_merges"} and isinstance(v, Mapping):
+            clean_counts: dict[str, int] = {}
+            for mk, mv in v.items():
+                disp_mk = _display_name(str(mk))
+                if isinstance(mv, int) and not isinstance(mv, bool):
+                    clean_counts[disp_mk] = mv
+                elif isinstance(mv, (Mapping, Sequence)) and not isinstance(mv, str):
+                    clean_counts[disp_mk] = len(mv)
+                else:
+                    withheld[0] += 1
+            out[k] = clean_counts
+        else:
+            withheld[0] += 1
+    return out
+
+
+def _filter_profile_schema(
+    rec: dict[str, Any],
+    *,
+    allow_outcome_summaries: bool,
+    withheld: list[int],
+) -> dict[str, Any]:
+    allowed: dict[str, Any] = {}
+    for key, item in rec.items():
+        if key not in _ALLOWED_PROFILE_TOP_KEYS or _is_interpretive(key):
+            withheld[0] += 1
+            continue
+        if key in {"numeric_summary", "univariate_summary"}:
+            if not allow_outcome_summaries:
+                withheld[0] += 1
+                continue
+            filtered_ns = _filter_numeric_summary_schema(item, withheld)
+            if filtered_ns:
+                allowed[key] = filtered_ns
+            continue
+        if key == "group_diagnostics":
+            fgd = _filter_group_diagnostics_schema(item, withheld)
+            if fgd:
+                allowed["group_diagnostics"] = fgd
+            continue
+        if key == "candidate_structures" and isinstance(item, Sequence) and not isinstance(item, str):
+            if not allow_outcome_summaries:
+                withheld[0] += 1
+                continue
+            cs_out: list[dict[str, Any]] = []
+            for cs_raw in item:
+                if not isinstance(cs_raw, Mapping):
+                    withheld[0] += 1
+                    continue
+                cs_rec = _record(cs_raw)
+                cs_clean: dict[str, Any] = {}
+                for csk, csv_val in cs_rec.items():
+                    if csk not in _ALLOWED_CANDIDATE_STRUCT_KEYS:
+                        withheld[0] += 1
+                        continue
+                    if csk == "columns":
+                        if (
+                            isinstance(csv_val, Sequence)
+                            and not isinstance(csv_val, (str, bytes))
+                            and all(
+                                isinstance(col_el, str)
+                                and 0 < len(col_el.strip()) <= 80
+                                and not _OUTCOME_SENTENCE_RE.search(col_el)
+                                and not _DIRECTIONAL_CHANGE_RE.search(col_el)
+                                for col_el in csv_val
+                            )
+                        ):
+                            cs_clean[csk] = [col_el.strip() for col_el in csv_val]
+                        else:
+                            withheld[0] += 1
+                    elif csk in {"complete_rows", "fitting_rows", "zero_compatible_rows", "zero_contradiction_rows"}:
+                        if isinstance(csv_val, int) and not isinstance(csv_val, bool) and csv_val >= 0:
+                            cs_clean[csk] = csv_val
+                        else:
+                            withheld[0] += 1
+                    elif csk in {"target_sum", "scale_constant", "match_rate", "fitting_row_match_rate", "null_permutation_match_rate"}:
+                        if _is_finite_number(csv_val):
+                            cs_clean[csk] = csv_val
+                        else:
+                            withheld[0] += 1
+                    elif csk in {"kind", "expression", "shuffle_scheme"}:
+                        if isinstance(csv_val, str):
+                            s_cs = _is_safe_design_string(csv_val, max_len=140)
+                            if s_cs is not None:
+                                cs_clean[csk] = s_cs
+                            else:
+                                withheld[0] += 1
+                        else:
+                            withheld[0] += 1
+                    elif isinstance(csv_val, bool):
+                        cs_clean[csk] = csv_val
+                    elif isinstance(csv_val, str):
+                        s_hint = _is_safe_design_string(csv_val, max_len=140)
+                        if s_hint is not None:
+                            cs_clean[csk] = s_hint
+                        else:
+                            withheld[0] += 1
+                    else:
+                        withheld[0] += 1
+                if cs_clean:
+                    cs_out.append(cs_clean)
+            allowed["candidate_structures"] = cs_out
+            continue
+        if key == "xlsx_formulas" and isinstance(item, Sequence) and not isinstance(item, str):
+            xf_out: list[dict[str, Any]] = []
+            for xf_raw in item:
+                if not isinstance(xf_raw, Mapping):
+                    withheld[0] += 1
+                    continue
+                xf_rec = _record(xf_raw)
+                xf_clean: dict[str, Any] = {}
+                for xfk, xfv in xf_rec.items():
+                    if xfk not in _ALLOWED_XLSX_FORMULA_KEYS:
+                        withheld[0] += 1
+                        continue
+                    if xfk == "column":
+                        if isinstance(xfv, str) and 0 < len(xfv.strip()) <= 80:
+                            xf_clean[xfk] = xfv.strip()
+                        else:
+                            withheld[0] += 1
+                    elif xfk in {"formula_cell_count", "data_row_count", "distinct_normalized_patterns"}:
+                        if isinstance(xfv, int) and not isinstance(xfv, bool) and xfv >= 0:
+                            xf_clean[xfk] = xfv
+                        else:
+                            withheld[0] += 1
+                    elif xfk == "literals_sanitized":
+                        if isinstance(xfv, bool):
+                            xf_clean[xfk] = xfv
+                        else:
+                            withheld[0] += 1
+                    elif xfk == "referenced_column_positions_1based":
+                        if (
+                            isinstance(xfv, Sequence)
+                            and not isinstance(xfv, (str, bytes))
+                            and all(isinstance(pos, int) and not isinstance(pos, bool) and pos >= 1 for pos in xfv)
+                        ):
+                            xf_clean[xfk] = list(xfv)
+                        else:
+                            withheld[0] += 1
+                    elif xfk in {"referenced_columns", "referenced_excel_columns", "normalized_patterns"}:
+                        max_el = 160 if xfk == "normalized_patterns" else 80
+                        if (
+                            isinstance(xfv, Sequence)
+                            and not isinstance(xfv, (str, bytes))
+                            and all(
+                                isinstance(el_s, str)
+                                and 0 < len(el_s.strip()) <= max_el
+                                and not _OUTCOME_SENTENCE_RE.search(el_s)
+                                and not _DIRECTIONAL_CHANGE_RE.search(el_s)
+                                for el_s in xfv
+                            )
+                        ):
+                            xf_clean[xfk] = [el_s.strip() for el_s in xfv]
+                        else:
+                            withheld[0] += 1
+                    else:
+                        withheld[0] += 1
+                if xf_clean:
+                    xf_out.append(xf_clean)
+            allowed["xlsx_formulas"] = xf_out
+            continue
+        if key == "worksheets" and isinstance(item, Sequence) and not isinstance(item, str):
+            ws_out: list[dict[str, str]] = []
+            for w in item:
+                if not isinstance(w, Mapping):
+                    withheld[0] += 1
+                    continue
+                w_name_raw = w.get("name")
+                w_state_raw = w.get("state", "visible")
+                if not isinstance(w_name_raw, str) or not isinstance(w_state_raw, str):
+                    withheld[0] += 1
+                    continue
+                w_state_clean = w_state_raw.strip()
+                w_name_clean = _is_safe_design_string(w_name_raw, max_len=80, reject_observations=True)
+                if w_name_clean is None or w_state_clean not in {"visible", "hidden", "veryHidden"}:
+                    withheld[0] += 1
+                    continue
+                ws_out.append({"name": w_name_clean, "state": w_state_clean})
+            if ws_out:
+                allowed["worksheets"] = ws_out
+            continue
+        if key == "warnings" and isinstance(item, Sequence) and not isinstance(item, str):
+            w_out: list[str] = []
+            for w_raw in item:
+                if isinstance(w_raw, str):
+                    w_clean = _strip_local_paths(w_raw).strip()
+                    w_clauses = [
+                        seg.strip()
+                        for seg in re.split(r"(?<=[.!?。！？])\s+|\r?\n+", w_clean)
+                        if seg and seg.strip()
+                    ]
+                    if (
+                        w_clean
+                        and w_clauses
+                        and len(w_clean) <= 180
+                        and all(_STRUCTURAL_WARNING_RE.search(cl) for cl in w_clauses)
+                        and not _OUTCOME_SENTENCE_RE.search(w_clean)
+                        and not _DIRECTIONAL_CHANGE_RE.search(w_clean)
+                        and not _UNIT_ID_MENTION_RE.search(w_clean)
+                        and not _TABULAR_ROW_LINE_RE.match(w_clean)
+                    ):
+                        w_out.append(w_clean)
+                    else:
+                        withheld[0] += 1
+                else:
+                    withheld[0] += 1
+            if w_out:
+                allowed["warnings"] = w_out
+            continue
+        if key == "columns" and isinstance(item, Sequence) and not isinstance(item, str):
+            clean_cols: list[dict[str, Any]] = []
+            for raw_col in item:
+                if not isinstance(raw_col, Mapping):
+                    withheld[0] += 1
+                    continue
+                c_rec = _record(raw_col)
+                c_out: dict[str, Any] = {}
+                for ck, cv in c_rec.items():
+                    if ck not in _ALLOWED_COLUMN_KEYS or _is_interpretive(ck):
+                        withheld[0] += 1
+                        continue
+                    if ck in {"numeric_summary", "quantiles"}:
+                        if not allow_outcome_summaries:
+                            withheld[0] += 1
+                            continue
+                        f_ns = _filter_numeric_summary_schema(cv, withheld)
+                        if f_ns:
+                            c_out[ck] = f_ns
+                    elif cv is None or isinstance(cv, (int, float, bool)) or (isinstance(cv, str) and len(cv) <= 80):
+                        c_out[ck] = cv
+                    elif ck in {"sentinel_tokens", "censoring_tokens"} and isinstance(cv, Sequence) and not isinstance(cv, str):
+                        c_out[ck] = [str(tok)[:24] for tok in cv[:10] if isinstance(tok, (str, int, float))]
+                    else:
+                        withheld[0] += 1
+                if c_out:
+                    clean_cols.append(c_out)
+            allowed["columns"] = clean_cols
+            continue
+        if item is None or isinstance(item, (int, float, bool)) or (isinstance(item, str) and len(item) <= 80):
+            allowed[key] = item
+        else:
+            withheld[0] += 1
+    return allowed
 
 
 def build_facts_only_brief(
@@ -525,7 +1064,7 @@ def build_facts_only_brief(
     discovery_profiles: Sequence[Mapping[str, Any]],
     provenance: Mapping[str, Any],
 ) -> str:
-    """Render raw design and structural facts without interpretation (D24, D25, D46)."""
+    """Render raw design and structural facts without interpretation, row observations, or association stats (D24, D25, B-P0-09)."""
     for index, profile in enumerate(discovery_profiles, 1):
         for key, item in _walk(profile):
             if key == "partition" and isinstance(item, str) and item.strip().lower() in {"holdout", "validation"}:
@@ -537,6 +1076,8 @@ def build_facts_only_brief(
     _reject_memory(provenance, "provenance")
 
     withheld = [0]
+    typed_design = _filter_design_facts_schema(design_facts, withheld)
+    typed_prov = _filter_provenance_schema(provenance, withheld)
     lines = [
         "# FACTS-ONLY BRIEF",
         "",
@@ -545,7 +1086,7 @@ def build_facts_only_brief(
         "",
         "## Part A: Design & Protocol Facts",
         "",
-        *_render(_clean(design_facts, _is_interpretive, withheld, facts_only=True)),
+        *_render(_clean(typed_design, _is_interpretive, withheld, facts_only=True)),
         "",
         "## Part B: Discovery-Partition Univariate & Algebraic Structure",
         "",
@@ -558,17 +1099,20 @@ def build_facts_only_brief(
         name = "unnamed"
         if name_key is not None:
             name = _LABEL_RE.sub("[classification withheld]", _display_name(rec.pop(name_key)))
-        partition = rec.pop("partition", None)
-        allowed: dict[str, Any] = {}
-        for key, item in rec.items():
-            if any(token in key for token in _PROFILE_TOKENS):
-                allowed[key] = item
-            else:
-                withheld[0] += 1
+        for extra_nk in _NAME_KEYS:
+            rec.pop(extra_nk, None)
+        partition_raw = rec.pop("partition", None) or rec.get("partition_profiled")
+        part_norm = str(partition_raw or "").strip().lower()
+        allow_outcome_summaries = part_norm in {"discovery", "full_no_holdout"}
+        allowed = _filter_profile_schema(
+            rec,
+            allow_outcome_summaries=allow_outcome_summaries,
+            withheld=withheld,
+        )
         lines += [
             f"### Discovery asset {index}: {_scalar(name)}",
             "",
-            f"- partition: {_scalar(partition) if partition else 'NOT STATED'}",
+            f"- partition: {_scalar(partition_raw) if partition_raw else 'NOT STATED (numeric summaries withheld)'}",
         ]
         cleaned = _clean(allowed, _is_interpretive, withheld, facts_only=True)
         if cleaned:
@@ -577,7 +1121,7 @@ def build_facts_only_brief(
     lines += [
         "## Part C: Provenance, Unopened Files & Unknowns",
         "",
-        *_render(_clean(provenance, _is_interpretive, withheld, facts_only=True)),
+        *_render(_clean(typed_prov, _is_interpretive, withheld, facts_only=True)),
         f"- interpretive or unrecognised fields withheld: {withheld[0]}",
         "",
     ]
@@ -684,11 +1228,7 @@ def build_phase2_packet(
     agent_name: str = "",
     cycle_id: int = 1,
 ) -> tuple[str, str]:
-    """Return the Phase 2 packet and its SHA-256 (D09, D26, D46).
-
-    ``agent_name`` is accepted for caller bookkeeping but is deliberately not
-    rendered: every agent must receive byte-identical input.
-    """
+    """Return the Phase 2 packet and its SHA-256 (D09, D26, D46)."""
     del agent_name
     if not isinstance(facts_only_brief, str) or not facts_only_brief.strip():
         raise ValueError("facts_only_brief must be non-empty text.")
@@ -743,7 +1283,7 @@ def build_phase2_packet(
     return packet, sha256_text(packet)
 
 
-# --- Phase 4: literature queries ---
+# --- Phase 4: literature queries (strict generic construct-only schema, B-P0-10) ---
 
 _QUERY_KEYS = (
     "question_id",
@@ -755,66 +1295,28 @@ _QUERY_KEYS = (
     "study_design_class",
     "competing_mechanism_classes",
 )
-# Generic field -> (rendered name, Phase 3 keys tried in order) when the generic field is absent.
-_QUERY_FALLBACKS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    ("estimand_generic", "estimand", ("estimand",)),
-    ("mechanism_class", "mechanism_summary", ("mechanism_summary", "mechanism")),
-    ("study_design_class", "independent_unit", ("independent_unit",)),
-    ("construct", "scope", ("scope",)),
-)
-_LOCATION_KEYS = frozenset({"lat", "lon", "long", "lng", "latitude", "longitude", "coordinate", "coordinates", "coords"})
 _COORDINATE_RE = re.compile(
     r"-?\d{1,3}\.\d{3,}\s*°?\s*[NSEW]?\s*[,;]\s*-?\d{1,3}\.\d{3,}"
+    r"|-?\d{1,2}\.\d{1,2}\s*[,;]\s*-?\d{1,3}\.\d{1,2}"
     r"|\d{1,3}\.\d+\s*°\s*[NSEW]\b|\d{1,3}\s*°\s*\d{1,2}\s*['\u2032]"
 )
-_DEGREE_COORDINATE_RE = re.compile(
-    r"[-\u2212]?\d{1,3}(?:\.\d+)?\s*°\s*"
-    r"(?:\d{1,2}(?:\.\d+)?\s*['\u2032]\s*(?:\d{1,2}(?:\.\d+)?\s*[\"\u2033]\s*)?[NSEW]?|[NSEW])(?!\w)"
-)
 _FILE_MENTION_RE = re.compile(r"\b[\w-]+\.(?:csv|tsv|xlsx?|parquet|nc|h5|tiff?|shp|geojson|rds)\b", re.IGNORECASE)
-_ANY_FILE_RE = re.compile(rf"(?:[\w.-]+[\\/])*[\w.-]+\.{_DATA_EXTENSIONS}\b", re.IGNORECASE)
-# The lookbehind keeps terms such as PM2.5, which are names rather than data values.
-_DECIMAL_RE = re.compile(r"(?<![\w.])[-+\u2212]?\d+\.\d+(?:[eE][-+]?\d+)?%?")
-
-
-def _generic_text(text: str) -> str:
-    text = _strip_local_paths(text)
-    for placeholder in (_PATH_PLACEHOLDER, _CONTACT_PLACEHOLDER):
-        text = text.replace(placeholder, " ")
-    for pattern in (_DEGREE_COORDINATE_RE, _COORDINATE_RE, _ANY_FILE_RE, _FILE_MENTION_RE, _DECIMAL_RE):
-        text = pattern.sub(" ", text)
-    text = re.sub(r"\(\s*[,;]?\s*\)", " ", text)
-    text = re.sub(r"\s+", " ", text)
-    return re.sub(r"\s+([,;.)])", r"\1", text).strip(" ,;:")
-
-
-def _generic_fallback(value: Any) -> Any:
-    """Return a query-safe copy of a Phase 3 field, or None when nothing is left."""
-    value = _plain(value)
-    if isinstance(value, Mapping):
-        out: dict[str, Any] = {}
-        for key, item in value.items():
-            canon = _canon(key)
-            if canon in _LOCATION_KEYS or _is_identity_key(canon):
-                continue
-            name, cleaned = _generic_text(str(_plain(key))), _generic_fallback(item)
-            if name and not _is_empty(cleaned):
-                out[name] = cleaned
-        return out or None
-    if isinstance(value, (list, tuple)):
-        return [c for c in (_generic_fallback(item) for item in value) if not _is_empty(c)] or None
-    if isinstance(value, str):
-        return _generic_text(value) or None
-    return value if isinstance(value, int) else None
+_STUDY_YEAR_RE = re.compile(r"\b(?:19|20)\d{2}(?:\s*[-–/]\s*(?:19|20)?\d{2})?\b")
 
 
 def build_phase4_query_packet(
-    candidate_question: Mapping[str, Any], *, task_kind: str = "LANDSCAPE", max_queries: int = 6
+    candidate_question: Mapping[str, Any],
+    *,
+    task_kind: str = "LANDSCAPE",
+    max_queries: int = 6,
+    forbidden_tokens: set[str] | None = None,
+    private_numbers: set[str] | None = None,
+    rare_tuples: list[set[str]] | None = None,
 ) -> str:
-    """Build a literature task from generic construct and method fields only (D30, D31).
+    """Build a literature task strictly from validated generic construct and method fields (D30, D31, B-P0-10).
 
-    Pre-populated generic fields are rejected if they hold private content.
-    Phase 3 fields used in place of missing generic ones are sanitised first.
+    Unrestricted Phase 3 prose fields (scope, mechanism, estimand) are never substituted as fallbacks.
+    Every supplied generic field is screened by screen_query() before packet construction.
     """
     kind = _canon(task_kind).upper()
     if kind not in {"LANDSCAPE", "REVERSE_NOVELTY_KILLER"}:
@@ -822,18 +1324,85 @@ def build_phase4_query_packet(
     if max_queries < 1:
         raise ValueError("max_queries must be >= 1.")
     rec = _record(candidate_question)
-    fields = {key: _plain(rec[key]) for key in _QUERY_KEYS if not _is_empty(rec.get(key))}
-    for generic_key, name, aliases in _QUERY_FALLBACKS:
-        if generic_key in fields:
+    fields: dict[str, Any] = {}
+    combined_screen_segments: list[str] = []
+
+    for key in _QUERY_KEYS:
+        if _is_empty(rec.get(key)):
             continue
-        fallback = _generic_fallback(_first(rec, *aliases))
-        if not _is_empty(fallback):
-            fields[name] = fallback
-    for key, item in _walk(fields):
-        if isinstance(item, str) and (
-            _contains_private_location(item) or _COORDINATE_RE.search(item) or _FILE_MENTION_RE.search(item)
-        ):
-            raise SearchPrivacyError(f"Query field '{key}' contains a path, contact, coordinate, or file name.")
+        raw_val = _plain(rec[key])
+        if key == "question_id":
+            if not isinstance(raw_val, str) or not re.fullmatch(r"Q\d{1,6}[A-Za-z]?(?:_V\d+)?", raw_val.strip()):
+                raise SearchPrivacyError(
+                    "Query field 'question_id' must be a fixed internal identifier (e.g. 'Q001'); free-text or unit IDs are forbidden (B-P0-10)."
+                )
+            fields[key] = raw_val.strip()
+            continue
+        if key == "competing_mechanism_classes" and isinstance(raw_val, (list, tuple)):
+            str_items: list[str] = []
+            for elem in raw_val:
+                if not isinstance(elem, str) or not elem.strip():
+                    raise SearchPrivacyError(
+                        "Query field 'competing_mechanism_classes' must contain only generic string labels."
+                    )
+                str_items.append(elem.strip())
+            fields[key] = str_items
+            to_screen = str_items
+        elif isinstance(raw_val, str):
+            fields[key] = raw_val.strip()
+            to_screen = [raw_val.strip()]
+        else:
+            raise SearchPrivacyError(
+                f"Query field '{key}' must be a generic string (nested mappings and numeric observations are forbidden)."
+            )
+
+        for seg in to_screen:
+            if (
+                _contains_private_location(seg)
+                or _COORDINATE_RE.search(seg)
+                or _FILE_MENTION_RE.search(seg)
+                or _STUDY_YEAR_RE.search(seg)
+            ):
+                raise SearchPrivacyError(
+                    f"Query field '{key}' contains a path, contact, coordinate, study year, or file name."
+                )
+            ok, reason = screen_query(
+                seg,
+                forbidden_tokens=forbidden_tokens,
+                private_numbers=private_numbers,
+                rare_tuples=rare_tuples,
+            )
+            if not ok:
+                raise SearchPrivacyError(f"Query field '{key}' rejected by privacy screen ({reason}).")
+            combined_screen_segments.append(seg)
+
+    # B-P0-10: Screen the combined scientific fields together so rare identifying tuples split across fields are caught!
+    if combined_screen_segments:
+        combined_txt = " ; ".join(combined_screen_segments)
+        ok_comb, reason_comb = screen_query(
+            combined_txt,
+            forbidden_tokens=forbidden_tokens,
+            private_numbers=private_numbers,
+            rare_tuples=rare_tuples,
+        )
+        if not ok_comb:
+            raise SearchPrivacyError(
+                f"Combined Phase 4 query fields rejected by privacy screen ({reason_comb})."
+            )
+
+    generic_content_keys = [k for k in fields if k != "question_id"]
+    if not generic_content_keys:
+        return "\n".join(
+            [
+                f"# Phase 4: Literature Query Task ({kind}) — GENERIC_FIELDS_REQUIRED",
+                "",
+                "- status: GENERIC_CONSTRUCT_FIELDS_REQUIRED",
+                "- reason: No validated generic construct, process, or study_design_class fields were supplied; "
+                "unrestricted Phase 3 prose fields (scope, mechanism, estimand) are withheld to prevent private detail or outcome leakage (D31).",
+                "- required_generic_keys: construct, estimand_generic, mechanism_class, study_design_class",
+                "",
+            ]
+        )
 
     lines = [
         f"# Phase 4: Literature Query Task ({kind})",
@@ -1081,7 +1650,7 @@ def build_phase5_debate_packet(
     return "\n".join(lines)
 
 
-# --- Phase 7: falsification ---
+# --- Phase 7: falsification (typed schemas & verified AST code stripping, B-P1-16 & B-P1-17) ---
 
 PHASE7_CHECKS_10: tuple[str, ...] = (
     "Construct–Indicator–Estimand fidelity (`estimand_version` drift check)",
@@ -1095,7 +1664,6 @@ PHASE7_CHECKS_10: tuple[str, ...] = (
     "Equal-explanatory-power established `H0` / abiotic rival sufficiency",
     "Sign-flip story vulnerability, transportability scope limits & belief/decision triviality",
 )
-# Rendered field -> accepted record keys, in order of preference.
 _PHASE7_QUESTION_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("question_id", ("question_id",)),
     ("title", ("title",)),
@@ -1136,6 +1704,7 @@ _HYPOTHESIS_KEYS = frozenset(
     }
 )
 _TEST_RESULT_KEYS = (
+    "execution_record_id",
     "status",
     "outcome_label",
     "outcome",
@@ -1162,21 +1731,398 @@ _TEST_RESULT_KEYS = (
     "failure_reason",
     "abandoned_reason",
 )
+_PHASE7_METRIC_SCHEMA: dict[str, str] = {
+    "effect": "numeric",
+    "effect_estimate": "numeric",
+    "estimate": "numeric",
+    "r": "numeric",
+    "r_within": "numeric",
+    "r_between": "numeric",
+    "r_within_units": "numeric",
+    "r_between_units": "numeric",
+    "slope": "numeric",
+    "slope_within": "numeric",
+    "slope_between": "numeric",
+    "statistic": "numeric",
+    "obs_stat": "numeric",
+    "ci_low": "numeric",
+    "ci_high": "numeric",
+    "confidence_interval": "num_pair",
+    "p_value": "prob",
+    "raw_p_value": "prob",
+    "coordinator_raw_p_value": "prob",
+    "unit_permutation_p": "prob",
+    "adjusted_p_value": "prob",
+    "holm_family_adjusted_p_value": "prob",
+    "negative_control_stat": "numeric",
+    "negative_control_p": "prob",
+    "alpha": "prob",
+    "min_effect": "numeric",
+    "equivalence_bound": "numeric",
+    "n_rows": "count",
+    "n_units": "count",
+    "data_rows_evaluated": "count",
+    "staged_file_count": "count",
+    "family_test_index": "count",
+    "family_total_tests": "count",
+    "non_p_value_rule": "bool",
+    "degenerate_variance": "bool",
+    "using_custom_script": "bool",
+    "data_fingerprint": "digest",
+    "spec_sha256": "digest",
+    "content_fingerprint": "digest",
+    "multiplicity_rule": "enum",
+    "staged_units": "unit_list",
+    "multiplicity_disclosure": "disclosure",
+}
+_ALLOWED_METRICS_KEYS = frozenset(_PHASE7_METRIC_SCHEMA.keys())
+_ALLOWED_LOOKS_SUMMARY_KEYS = frozenset(
+    {
+        "raw_look_events_count",
+        "total_looks",
+        "effective_looks_count",
+        "discovery_looks",
+        "holdout_looks",
+        "total_looks_by_kind",
+        "effective_looks_by_kind",
+        "test_events_count",
+        "unique_pilot_tests_count",
+        "pilot_tests_count",
+        "holdout_openings_count",
+        "holdout_status",
+        "decisions_settled_count",
+        "confirmations_granted",
+        "queries_screened_count",
+    }
+)
 
 
-def _neutral_hypotheses(value: Any) -> Any:
+def _is_finite_number(val: Any) -> bool:
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        return False
+    try:
+        return math.isfinite(float(val))
+    except (OverflowError, ValueError, TypeError):
+        return False
+
+
+def _filter_typed_metrics(raw_metrics: Any) -> dict[str, Any]:
+    """Keep only strictly typed numerical/custody metrics under a unified schema, blocking interpretive prose (B-P1-17, R3-B-P1-02, R4-B2-P1-01)."""
+    if not isinstance(raw_metrics, Mapping):
+        return {}
+    rec = _record(raw_metrics)
+    out: dict[str, Any] = {}
+    withheld_metric_count = 0
+    for k in sorted(rec.keys()):
+        rule = _PHASE7_METRIC_SCHEMA.get(k)
+        if rule is None or _is_identity_key(k):
+            continue
+        val = _plain(rec[k])
+        if val is None:
+            continue
+        if rule == "numeric":
+            if _is_finite_number(val):
+                out[k] = val
+            else:
+                withheld_metric_count += 1
+        elif rule == "prob":
+            if _is_finite_number(val) and 0.0 <= float(val) <= 1.0:
+                out[k] = val
+            else:
+                withheld_metric_count += 1
+        elif rule == "count":
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                out[k] = val
+            else:
+                withheld_metric_count += 1
+        elif rule == "num_pair":
+            if (
+                isinstance(val, (list, tuple))
+                and len(val) == 2
+                and _is_finite_number(val[0])
+                and _is_finite_number(val[1])
+            ):
+                out[k] = [val[0], val[1]]
+            else:
+                withheld_metric_count += 1
+        elif rule == "bool":
+            if isinstance(val, bool):
+                out[k] = val
+        elif rule == "digest":
+            if isinstance(val, str) and bool(re.fullmatch(r"[A-Za-z0-9_:.\-]{4,96}", val.strip())):
+                out[k] = val.strip()
+        elif rule == "enum":
+            if isinstance(val, str) and bool(re.fullmatch(r"[A-Za-z0-9_\-]{2,48}", val.strip())):
+                out[k] = val.strip()
+        elif rule == "unit_list":
+            if isinstance(val, (list, tuple)) and all(
+                isinstance(x, (int, str))
+                and not isinstance(x, bool)
+                and bool(re.fullmatch(r"[A-Za-z0-9_.\-]{1,32}", str(x).strip()))
+                for x in val
+            ):
+                out[k] = [str(x).strip() if isinstance(x, str) else x for x in val]
+        elif rule == "disclosure":
+            if isinstance(val, str) and len(val) <= 160:
+                clean_disc = _strip_local_paths(val.strip())
+                if re.fullmatch(
+                    r"Result\s+[A-Za-z0-9_.\-]+\s+was\s+test\s+\d+\s+of\s+\d+"
+                    r"(?:\s+in\s+[A-Za-z0-9_\-\s]{1,32}\s+family)?"
+                    r"(?:\s*\([A-Za-z0-9_\-]+\))?\.?",
+                    clean_disc,
+                ):
+                    out[k] = clean_disc
+    if withheld_metric_count > 0:
+        out["withheld_unrepresentable_metrics"] = withheld_metric_count
+    return out
+
+
+_VALID_HOLDOUT_STATUS_TOKENS = frozenset({"NONE", "LOCKED", "OPENED", "SPENT", "NOT_FEASIBLE"})
+_VALID_TEST_RESULT_ENUM_TOKENS = frozenset(
+    {
+        "PLANNED",
+        "PLANNED_UNEXECUTED",
+        "REGISTERED_PLAN",
+        "RUNNING",
+        "COMPLETED",
+        "FAILED",
+        "FAILED_NO_OUTCOME",
+        "TIMEOUT",
+        "TIMED_OUT",
+        "ABANDONED",
+        "PENDING",
+        "EMITTED_UNEXECUTED",
+        "SURVIVED_PILOT_SCREENING",
+        "CONFIRMED_WITHIN_SCOPE",
+        "REJECTED_CONFIRMATION",
+        "NULL_RESULT",
+        "INCONCLUSIVE",
+        "REFUTED",
+        "FALSIFIED",
+        "CONTRADICTED",
+        "ARTIFACTUAL",
+        "SUPPORTS",
+        "REFUTES",
+        "PASS",
+        "FAIL",
+        "UNKNOWN",
+        "NOT_APPLICABLE",
+        "IDENTIFIABLE",
+        "UNIDENTIFIABLE",
+        "CONDITIONAL",
+        "PRACTICALLY_LIMITED",
+        "NOT_IDENTIFIABLE",
+        "AST_SAFETY_REJECTED",
+        "BLOCKED_AST",
+        "SPEC_INCOMPLETE",
+        "INVALID_PILOT_SPEC",
+        "AMBIGUOUS_PILOT_BINDING",
+        "NO_STRUCTURED_RESULT",
+        "UNVERIFIED_AUTHORITATIVE_ASSESSMENT_REQUIRED",
+        "UNTESTED",
+    }
+)
+
+
+def _filter_typed_test_outcome(rec: dict[str, Any]) -> dict[str, Any]:
+    """Enforce typed schema on every Phase 7 test outcome field so unrestricted result/results containers never leak prose (B-P1-17)."""
+    outcome: dict[str, Any] = {}
+    for key in _TEST_RESULT_KEYS:
+        if _is_empty(rec.get(key)):
+            continue
+        val = _plain(rec[key])
+        if key == "metrics":
+            typed_m = _filter_typed_metrics(val)
+            if typed_m:
+                outcome["metrics"] = typed_m
+        elif key in {"result", "results"}:
+            if isinstance(val, Mapping):
+                typed_r = _filter_typed_metrics(val)
+                if typed_r:
+                    outcome[key] = typed_r
+            elif isinstance(val, str) and val.strip().upper() in _VALID_TEST_RESULT_ENUM_TOKENS:
+                outcome[key] = val.strip().upper()
+        elif key in {"negative_control_outcome", "negative_control_result"}:
+            if isinstance(val, Mapping):
+                typed_nc = _filter_typed_metrics(val)
+                if typed_nc:
+                    outcome[key] = typed_nc
+            elif isinstance(val, str) and val.strip().upper() in _VALID_TEST_RESULT_ENUM_TOKENS:
+                outcome[key] = val.strip().upper()
+        elif key in {"status", "outcome_label", "outcome", "decision_result", "identifiability", "error_source_check"}:
+            if isinstance(val, str):
+                tok = re.sub(r"[\s\-]+", "_", val.strip().upper())
+                if tok in _VALID_TEST_RESULT_ENUM_TOKENS:
+                    outcome[key] = tok
+        elif key in {"execution_record_id", "script_sha256"}:
+            if isinstance(val, str) and bool(re.fullmatch(r"[A-Za-z0-9_:.\-]{2,96}", val.strip())):
+                outcome[key] = val.strip()
+        elif key in {"estimate", "effect_estimate"}:
+            if _is_finite_number(val):
+                outcome[key] = val
+        elif key == "p_value":
+            if _is_finite_number(val) and 0.0 <= float(val) <= 1.0:
+                outcome[key] = val
+        elif key in {"interval", "confidence_interval"}:
+            if (
+                isinstance(val, (list, tuple))
+                and len(val) == 2
+                and _is_finite_number(val[0])
+                and _is_finite_number(val[1])
+            ):
+                outcome[key] = [val[0], val[1]]
+        elif key in {"n_units", "independent_units", "plan_revision", "run_revision", "exit_code"}:
+            if isinstance(val, int) and not isinstance(val, bool):
+                outcome[key] = val
+        elif key in {"error", "failure_reason", "abandoned_reason"}:
+            if isinstance(val, str):
+                clean_err = _strip_local_paths(val).strip()
+                if (
+                    0 < len(clean_err) <= 120
+                    and (
+                        bool(re.fullmatch(r"[A-Za-z0-9_:.\-\s()=/]{2,120}", clean_err))
+                        and not _is_interpretive(_canon(clean_err))
+                        and not _OUTCOME_SENTENCE_RE.search(clean_err)
+                    )
+                ):
+                    outcome[key] = clean_err
+    return outcome
+
+
+def _filter_typed_looks_summary(raw_looks: Mapping[str, Any]) -> dict[str, Any]:
+    """Restrict looks_summary to deterministically sorted integer counts and breakdown mappings (R4-1, B-P1-17)."""
+    rec = _record(raw_looks)
+    out: dict[str, Any] = {}
+    for k in sorted(_ALLOWED_LOOKS_SUMMARY_KEYS):
+        if k not in rec:
+            continue
+        v = _plain(rec[k])
+        if k == "holdout_status":
+            if isinstance(v, str) and v.strip().upper() in _VALID_HOLDOUT_STATUS_TOKENS:
+                out[k] = v.strip().upper()
+        elif k in {"total_looks_by_kind", "effective_looks_by_kind"}:
+            if isinstance(v, Mapping):
+                clean_map = {
+                    str(mk)[:64]: int(mv)
+                    for mk, mv in sorted(v.items(), key=lambda kv: str(kv[0]))
+                    if bool(re.fullmatch(r"[A-Za-z0-9_\-]{2,64}", str(mk).strip()))
+                    and isinstance(mv, int)
+                    and not isinstance(mv, bool)
+                    and mv >= 0
+                }
+                out[k] = clean_map
+        elif isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+            out[k] = v
+    return out
+
+
+def _hypothesis_version_matches(
+    raw_item: Any,
+    target_estimand_version: int | None,
+    *,
+    require_explicit_version: bool = False,
+) -> bool:
+    if target_estimand_version is None or not isinstance(raw_item, Mapping):
+        return not require_explicit_version
+    rec = _record(raw_item)
+    ev_raw = rec.get("estimand_version")
+    if ev_raw is None:
+        return not require_explicit_version
+    if isinstance(ev_raw, bool) or not isinstance(ev_raw, int) or ev_raw <= 0:
+        return False
+    return ev_raw == int(target_estimand_version)
+
+
+def _hypothesis_owner_matches(raw_item: Any, target_question_id: str) -> bool:
+    if not isinstance(raw_item, Mapping):
+        return True
+    owners = _hypothesis_owners(raw_item)
+    if not owners:
+        return True
+    return bool(target_question_id) and target_question_id in owners
+
+
+def _sanitize_hypothesis_scalar_fields(rec: dict[str, Any]) -> dict[str, Any]:
+    """Validate each allowed hypothesis field strictly by expected type so nested mappings cannot smuggle stale versions (B-P1-17)."""
+    clean_h: dict[str, Any] = {}
+    for key, item in rec.items():
+        if key not in _HYPOTHESIS_KEYS:
+            continue
+        plain_v = _plain(item)
+        if key == "estimand_version":
+            if not isinstance(plain_v, bool) and isinstance(plain_v, int) and plain_v > 0:
+                clean_h[key] = plain_v
+        elif isinstance(plain_v, str) and plain_v.strip():
+            clean_h[key] = _strip_local_paths(plain_v.strip())[:600]
+        elif isinstance(plain_v, (list, tuple)) and all(isinstance(el, str) and el.strip() for el in plain_v):
+            clean_h[key] = [_strip_local_paths(el.strip())[:240] for el in plain_v]
+    return clean_h
+
+
+def _neutral_hypotheses(
+    value: Any,
+    *,
+    target_estimand_version: int | None = None,
+    target_question_id: str = "",
+    require_explicit_version: bool = False,
+) -> Any:
     value = _plain(value)
     if isinstance(value, (list, tuple)):
-        return [_neutral_hypotheses(item) for item in value]
+        kept_list = []
+        for item in value:
+            if not _hypothesis_owner_matches(item, target_question_id):
+                continue
+            if not _hypothesis_version_matches(
+                item,
+                target_estimand_version,
+                require_explicit_version=require_explicit_version,
+            ):
+                continue
+            cleaned_el = _neutral_hypotheses(
+                item,
+                target_estimand_version=target_estimand_version,
+                target_question_id=target_question_id,
+                require_explicit_version=require_explicit_version,
+            )
+            if not _is_empty(cleaned_el):
+                kept_list.append(cleaned_el)
+        return kept_list
     if isinstance(value, Mapping):
         rec = _record(value)
-        if _HYPOTHESIS_KEYS.intersection(rec):
-            return {key: item for key, item in rec.items() if key in _HYPOTHESIS_KEYS}
-        # A mapping such as {"H0": ..., "H1": ...} is keyed by hypothesis label.
-        return {
-            key: _neutral_hypotheses(item) for key, item in value.items() if re.fullmatch(r"[Hh]\w{1,3}", str(key))
-        }
-    return value
+        if _HYPOTHESIS_KEYS.intersection(rec) or "question_id" in rec or "question_ids" in rec:
+            if not _hypothesis_owner_matches(rec, target_question_id):
+                return {}
+            if not _hypothesis_version_matches(
+                rec,
+                target_estimand_version,
+                require_explicit_version=require_explicit_version,
+            ):
+                return {}
+            return _sanitize_hypothesis_scalar_fields(rec)
+        out_map: dict[str, Any] = {}
+        for key, item in value.items():
+            if not re.fullmatch(r"[Hh]\w{1,3}", str(key)):
+                continue
+            if not _hypothesis_owner_matches(item, target_question_id):
+                continue
+            if not _hypothesis_version_matches(
+                item,
+                target_estimand_version,
+                require_explicit_version=require_explicit_version,
+            ):
+                continue
+            cleaned_item = _neutral_hypotheses(
+                item,
+                target_estimand_version=target_estimand_version,
+                target_question_id=target_question_id,
+                require_explicit_version=require_explicit_version,
+            )
+            if not _is_empty(cleaned_item):
+                out_map[key] = cleaned_item
+        return out_map
+    if isinstance(value, str):
+        return _strip_local_paths(value.strip())[:600]
+    return _WITHHELD
 
 
 def _hypothesis_owners(raw: Any) -> set[str]:
@@ -1194,16 +2140,52 @@ def _hypothesis_owners(raw: Any) -> set[str]:
 
 
 def _phase7_hypotheses(question: Mapping[str, Any], active_hypotheses: Sequence[Mapping[str, Any]]) -> Any:
-    own = question.get("hypotheses")
-    if not _is_empty(own):
-        return own
+    q_ver: int | None = None
+    if question.get("estimand_version") is not None:
+        try:
+            if not isinstance(question["estimand_version"], bool):
+                q_ver = int(question["estimand_version"])
+        except (TypeError, ValueError):
+            q_ver = None
+
     question_id = str(_plain(question.get("question_id")) or "").strip()
+    require_ver = bool(q_ver is not None and q_ver > 1)
     selected = []
     for raw in active_hypotheses or ():
         owners = _hypothesis_owners(raw)
-        if not owners or question_id in owners:
-            selected.append(raw)
-    return selected or _first(question, "competing_hypotheses", "competing_explanations")
+        if not owners or (question_id and question_id not in owners):
+            continue
+        if isinstance(raw, Mapping) and q_ver is not None:
+            r_rec = _record(raw)
+            if not _hypothesis_version_matches(r_rec, q_ver, require_explicit_version=True):
+                continue
+        selected.append(raw)
+    if selected:
+        return _neutral_hypotheses(
+            selected,
+            target_estimand_version=q_ver,
+            target_question_id=question_id,
+            require_explicit_version=True,
+        )
+
+    own = question.get("hypotheses")
+    if not _is_empty(own):
+        cleaned_own = _neutral_hypotheses(
+            own,
+            target_estimand_version=q_ver,
+            target_question_id=question_id,
+            require_explicit_version=require_ver,
+        )
+        return {} if cleaned_own is _WITHHELD else cleaned_own
+
+    chosen = _first(question, "competing_hypotheses", "competing_explanations")
+    cleaned_chosen = _neutral_hypotheses(
+        chosen,
+        target_estimand_version=q_ver,
+        target_question_id=question_id,
+        require_explicit_version=require_ver,
+    )
+    return [] if cleaned_chosen is _WITHHELD else cleaned_chosen
 
 
 def _fenced_code(code: str, language: str) -> list[str]:
@@ -1213,22 +2195,28 @@ def _fenced_code(code: str, language: str) -> list[str]:
 
 
 def build_phase7_allowlist_packet(
-    q_record: Mapping[str, Any],
-    facts_brief: str,
-    tests_in_family: Sequence[Mapping[str, Any]],
-    clean_code_map: Mapping[str, str],
-    looks_summary: Mapping[str, Any],
+    q_record: Mapping[str, Any] | None = None,
+    facts_brief: str | None = None,
+    tests_in_family: Sequence[Mapping[str, Any]] | None = None,
+    clean_code_map: Mapping[str, str] | None = None,
+    looks_summary: Mapping[str, Any] | None = None,
     *,
+    question: Mapping[str, Any] | None = None,
+    facts_only_brief: str | None = None,
+    family_test_runs: Sequence[Mapping[str, Any]] | None = None,
+    stripped_pilot_code_by_test: Mapping[str, str] | None = None,
     active_hypotheses: Sequence[Mapping[str, Any]] = (),
 ) -> str:
-    """Build a context-stripped falsification packet from allow-listed fields (D38, D39).
-
-    ``active_hypotheses`` supplies the H0..Hk set when the question record does
-    not carry its own; entries keyed to other questions are left out.
-    """
-    question = _record(q_record)
-    neutral: dict[str, Any] = {name: _first(question, *aliases) for name, aliases in _PHASE7_QUESTION_FIELDS}
-    neutral["hypotheses"] = _neutral_hypotheses(_phase7_hypotheses(question, active_hypotheses))
+    """Build a context-stripped falsification packet from allow-listed typed fields (D38, D39, R4-1, B-P1-16, B-P1-17)."""
+    eff_q = q_record if q_record is not None else question
+    if eff_q is None:
+        raise TypeError("build_phase7_allowlist_packet() requires 'q_record' or 'question'.")
+    eff_facts = facts_brief if facts_brief is not None else (facts_only_brief or "")
+    eff_tests = tests_in_family if tests_in_family is not None else (family_test_runs or ())
+    eff_code = clean_code_map if clean_code_map is not None else (stripped_pilot_code_by_test or {})
+    q_norm = _record(eff_q)
+    neutral: dict[str, Any] = {name: _first(q_norm, *aliases) for name, aliases in _PHASE7_QUESTION_FIELDS}
+    neutral["hypotheses"] = _phase7_hypotheses(q_norm, active_hypotheses)
 
     lines = [
         "# Phase 7: Independent Falsification",
@@ -1243,18 +2231,18 @@ def build_phase7_allowlist_packet(
         "## Data facts",
         "",
         "<<<BEGIN FACTS>>>",
-        _strip_local_paths(facts_brief or "").strip() or "UNKNOWN",
+        _strip_local_paths(eff_facts).strip() or "UNKNOWN",
         "<<<END FACTS>>>",
         "",
         "## All tests in this family",
         "",
-        f"Total runs listed: {len(tests_in_family)}. Null, negative, failed, and exploratory runs are included.",
+        f"Total runs listed: {len(eff_tests)}. Null, negative, failed, abandoned, and exploratory runs are included.",
         "",
     ]
-    for index, raw in enumerate(tests_in_family, 1):
+    for index, raw in enumerate(eff_tests, 1):
         rec = _record(raw)
         spec = {key: rec.get(key) for key in _PILOT_FIELDS_15}
-        outcome = {key: rec[key] for key in _TEST_RESULT_KEYS if not _is_empty(rec.get(key))}
+        outcome = _filter_typed_test_outcome(rec)
         test_name = _scalar(_strip_local_paths(str(_plain(rec.get("test_id")) or "UNKNOWN")))
         lines += [
             f"### Run {index}: {test_name}",
@@ -1266,23 +2254,29 @@ def build_phase7_allowlist_packet(
             *(_render(_clean(outcome, _is_identity_key, [0])) if outcome else ["- UNKNOWN (no outcome recorded)"]),
             "",
         ]
+    typed_looks = _filter_typed_looks_summary(looks_summary or {})
     lines += [
-        *_section("Looks taken", _record(looks_summary), "UNKNOWN (no look summary recorded)."),
+        *_section("Looks taken", typed_looks, "UNKNOWN (no look summary recorded)."),
         "## Analysis code",
         "",
-        "Comments and docstrings are removed, and local paths are redacted.",
+        "Comments and pure constant docstrings are removed, and local paths are redacted.",
         "",
     ]
-    if not clean_code_map:
+    if not eff_code:
         lines += ["- No analysis code recorded.", ""]
-    for index, (name, source) in enumerate(clean_code_map.items(), 1):
-        cleaned = _strip_local_paths(strip_python_comments_and_docstrings(source))
-        parseable = _is_parseable(source)
+    for index, (name, source) in enumerate(eff_code.items(), 1):
         lines.append(f"### Script {index}: {_scalar(_display_name(name))}")
         lines.append("")
-        if not parseable:
-            lines += ["Note: this source is not parseable Python; only `#` comments were removed.", ""]
-        lines += [*_fenced_code(cleaned, "python" if parseable else "text"), ""]
+        if not _is_parseable(source):
+            src_digest = sha256_text(source or "")
+            lines += [
+                f"- Withheld from blind packet: script is not parseable Python (sha256={src_digest}); "
+                "cannot verify AST docstring stripping (D38/B-P1-17).",
+                "",
+            ]
+            continue
+        cleaned = _strip_local_paths(strip_python_comments_and_docstrings(source))
+        lines += [*_fenced_code(cleaned, "python"), ""]
     lines += [
         "## Ten required checks",
         "",
@@ -1303,8 +2297,8 @@ def build_phase7_allowlist_packet(
         "",
         *_json_block(
             {
-                "question_id": _clean(_plain(question.get("question_id")), _is_identity_key, [0]),
-                "estimand_version": _plain(question.get("estimand_version")),
+                "question_id": _clean(_plain(q_norm.get("question_id")), _is_identity_key, [0]),
+                "estimand_version": _plain(q_norm.get("estimand_version")),
                 "checks": [
                     {
                         "check_number": 1,

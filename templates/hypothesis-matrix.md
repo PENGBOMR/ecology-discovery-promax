@@ -29,7 +29,7 @@ Prioritize contrasts where hypotheses predict **opposite signs** or **rank rever
 - **Matches `H1` and excludes `H0`, `H2`:** `H1` survives risky test; test generality across an independent error source.
 - **Matches `H2` and excludes `H1`:** Retire or demote `H1`; re-center inquiry on `H2` at its proper ecological level.
 - **Both `H1` and `H2` contribute:** Quantify partitioned shares and identify the state variable governing regime switching.
-- **Matches `H0` (with positive control passing and MDE `<= [X]`):** Stop new-mechanism story; report artifact fix or informative null boundary.
+- **Practical equivalence to `H0` (prospective design adequacy requires planned `MDE < Delta` at stated power/alpha recorded separately; realized statistical equivalence requires the entire realized interval / TOST inside prespecified two-sided bounds `[-Delta, +Delta]`—or realized upper confidence bound `< +Delta` to rule out increases `>= +Delta`, or realized lower confidence bound `> -Delta` to rule out decreases `<= -Delta`—plus positive control confirming assay sensitivity):** Stop new-mechanism story; report artifact fix or informative null boundary (neither planned MDE nor a passing positive control establishes equivalence if the realized bound fails the directional or two-sided criterion).
 - **Imprecise / wide interval:** Test did not decide; improve design precision or stop—never lean on an noisy sign.
 - **Control or auxiliary check fails:** Test is invalid; repair apparatus/assay before interpreting biological outcomes.
 - **Predicted by no listed rival:** Hypothesis set is incomplete; return to `references/03-anomaly-triage.md` and tag new ideas `POST-DATA`.

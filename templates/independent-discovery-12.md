@@ -185,7 +185,8 @@ Scaling exponents, thresholds and timing contrasts may replace signs if the data
 ## 12. Decision Leverage, Informative Null Value & Strongest Reason NOT to Pursue
 
 - **Belief or management action that would change if true:**
-- **Minimum detectable effect (MDE) for a zero result to matter:** `[natural units, or Unknown with a plan to obtain it]`
+- **Prespecified equivalence bounds (`[-Delta, +Delta]` two-sided, `< +Delta` non-increase, or `> -Delta` non-decrease) & planned MDE (record MDE, power and alpha separately):** `[natural units, or Unknown with a plan to obtain it]`
+- **Realized-interval / equivalence criterion:** `[two-sided: entire realized CI / TOST inside [-Delta, +Delta]; one-sided: upper bound < +Delta to exclude increases >= +Delta, or lower bound > -Delta to exclude decreases <= -Delta; passing positive control verifies sensitivity separately]`
 - **What an informative null would teach:**
 - **Strongest reason NOT to pursue:** `[the single best scientific case against this idea, stated as its critic would state it]`
 
@@ -207,7 +208,7 @@ Keep the marker line below exactly as written, directly above the JSON block. Th
 - Put `H0` in `null_hypothesis_h0`, and add one `competing_explanations` object for each of `H1..Hk` in Item 8.
 - Set `identifiability` from Item 10: `NOT_IDENTIFIABLE` if the structural verdict fails, `PRACTICALLY_LIMITED` if only the practical verdict fails, `IDENTIFIABLE` if both hold, and `UNKNOWN` otherwise.
 - Set `protected_lanes` to an empty list `[]` when neither lane applies.
-- State the minimum detectable effect, in natural units, and what a null would teach in `informative_null_value`.
+- State the prespecified equivalence bounds (`[-Delta, +Delta]`, upper `< +Delta`, or lower `> -Delta`), planned MDE (with power and alpha) in natural units, realized-interval equivalence rule, and what a null would teach in `informative_null_value`.
 - Set `origin` to `PRE-DATA` only if the question was registered before any look at the variables.
 - Leave `keep_reason` empty unless `no_new_question_keep` is `true`.
 - For a `SPARK`, use `"Unknown"` for text not yet available and `"UNKNOWN"` for `identifiability`.

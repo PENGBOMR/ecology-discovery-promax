@@ -225,16 +225,17 @@ Compare specifications on the same observations where possible.
 
 ## 22. Minimum Detectable Effect (MDE), Pre-Committed Result -> Action Map & Hard Stop/Failure Rules
 
-- **Smallest effect that would matter ecologically or for management:** `[natural units and reason]`
-- **MDE under the actual sampling hierarchy:** `[value, power, error rate and method]`
-- **Can a null be informative?** `Yes` | `No` — `[compare the MDE with the smallest effect that matters]`
+- **Smallest effect that would matter (`Delta`) and prespecified equivalence bounds:** `[two-sided [-Delta, +Delta], upper bound < +Delta to exclude increases >= +Delta, or lower bound > -Delta to exclude decreases <= -Delta, in natural units with ecological/management reason]`
+- **Planned MDE under the actual sampling hierarchy:** `[MDE, power, alpha/error rate and method — recorded separately from the realized interval]`
+- **Equivalence test & realized-interval criterion:** `[two-sided: entire realized interval / TOST inside [-Delta, +Delta]; one-sided non-increase: realized upper confidence bound < +Delta; one-sided non-decrease: realized lower confidence bound > -Delta; a passing positive control does not replace the equivalence test]`
+- **Can a null be informative?** `Yes` | `No` — `[separate prospective design adequacy (planned MDE < Delta at stated power/alpha) from post-data statistical interpretation (whether the realized interval satisfies the prespecified two-sided or side-specific directional equivalence bound above)]`
 
 | Result | Interpretation permitted | Action committed in advance |
 |---|---|---|
 | Matches `H1` and excludes its rivals | `[bounded support]` | `[action]` |
 | Matches a rival | `[H1 retired or demoted]` | `[action]` |
 | Indicates coexistence | `[partitioned contributions]` | `[action]` |
-| Precise null | `[effects above the stated bound excluded]` | `[action]` |
+| Practical equivalence null | `[entire realized interval inside [-Delta, +Delta], upper bound < +Delta, or lower bound > -Delta as prespecified]` | `[action]` |
 | Imprecise | `[undecided; not evidence of no effect]` | `[improve precision or stop]` |
 | Control or auxiliary check fails | `[test invalid]` | `[repair before interpretation]` |
 | Predicted by no listed hypothesis | `[hypothesis set incomplete]` | `[new idea tagged POST-DATA]` |

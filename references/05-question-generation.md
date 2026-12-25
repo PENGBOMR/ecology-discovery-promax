@@ -8,7 +8,7 @@ Do **not** march mechanically through every lens below, and do **not** flood the
 
 1. Start from the **single sharpest friction point** in the system (an unexplained residual, a construct gap, an unverified textbook assumption, or a field observation that felt wrong).
 2. Activate **1–3 high-affinity lenses** from Section 2 plus **1 unconstrained Free-Discovery check (Lens 8)**.
-3. Express at most **1–3 substantively distinct candidates** per round. Two candidates that rely on the same discriminating test and revise the same belief count as one candidate—merge them.
+3. Express at most **1–3 substantively distinct candidates** per round. Merge two candidates only when their **independent unit, target estimand, and discriminating prediction wedge** all match (`D28`); preserve distinct ecological mechanisms as separate competing hypotheses (grouped explicitly under observational equivalence if current contrasts cannot separate them).
 
 ## 2. Eight Generative Lens Clusters (Covering All 16 Discovery Dimensions)
 

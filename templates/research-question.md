@@ -34,6 +34,6 @@
 10. **Missing evidence and identifiability verdict** *(QUESTION)*: Specific unmeasured variable or orthogonal contrast needed, plus explicit **structural vs. practical identifiability verdict** and required assumptions.
 11. **Decisive test** *(QUESTION)*: Cheapest MVT and decisive test (using Steps 1–6 in `references/07-identification-and-tests.md`, plus positive/negative controls and pre-specified auxiliary assumptions).
 12. **Scientific consequence** *(QUESTION)*: What specific belief, model formulation, budget estimate, or management ranking must change if supported?
-13. **Null-result value** *(QUESTION)*: Minimum detectable effect size required so a null outcome is informative rather than underpowered.
+13. **Null-result value** *(QUESTION)*: Prespecified equivalence bounds (`[-Delta, +Delta]` two-sided, upper bound `< +Delta` to exclude increases `>= +Delta`, or lower bound `> -Delta` to exclude decreases `<= -Delta`), planned MDE (power and alpha recorded separately), and realized-interval containment rule so a null outcome is informative rather than underpowered.
 14. **Scope** *(TENSION+)*: Taxa, ecosystems, spatial grain/extent, and temporal domain supported.
 15. **Failure conditions** *(QUESTION)*: Pre-committed empirical or mathematical outcomes that pause, narrow, or terminate this direction.

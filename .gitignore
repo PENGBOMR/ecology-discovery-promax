@@ -7,3 +7,7 @@ __pycache__/
 Thumbs.db
 *.tmp
 .env
+_RESEARCH_DISCOVERY/
+*__discovery/
+*_discovery/
+_LONG_TERM_MEMORY/
